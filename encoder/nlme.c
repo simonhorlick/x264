@@ -400,7 +400,7 @@ static void nlme_frame_motion( x264_t *h )
 static int nlme_static_penalty( x264_t *h, x264_mb_analysis_t *a, int ref, const int16_t mv[2] )
 {
     int b_frames = X264_MIN( h->param.i_bframe, 3 );
-    if( !b_frames || ref || abs( mv[0] ) > 1 || abs( mv[1] ) > 1 )
+    if( !a->b_nlme_motion || !b_frames || ref || abs( mv[0] ) > 1 || abs( mv[1] ) > 1 )
         return 0;
     nlme_frame_motion( h );
     x264_frame_t *f = h->fenc;
@@ -856,7 +856,7 @@ static int nlme_b_frame_seed( x264_t *h, x264_mb_analysis_t *a )
  * inherit something other than the frame's dominant motion? */
 static int nlme_b_misseeded( x264_t *h, x264_mb_analysis_t *a )
 {
-    if( (h->mb.i_neighbour & MB_TOP) || !h->sh.b_direct_spatial_mv_pred || !a->b_direct_available ||
+    if( !a->b_nlme_motion || (h->mb.i_neighbour & MB_TOP) || !h->sh.b_direct_spatial_mv_pred || !a->b_direct_available ||
         !nlme_b_frame_seed( h, a ) )
         return 0;
     x264_frame_t *f = h->fenc;
@@ -909,7 +909,7 @@ static int nlme_b_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_type, int 
         return 0;
     if( nlme_b_misseeded( h, a ) && nlme_b_seed( h, a, p_type, p_cost ) )
         return 1;
-    if( i_partition != D_16x16 )
+    if( !a->b_nlme_rd || i_partition != D_16x16 )
         return 0;
     static const uint8_t type[5] = { B_SKIP, B_DIRECT, B_L0_L0, B_L1_L1, B_BI_BI };
     int cost[5] = { i_bskip_cost, a->i_rd16x16direct, a->l0.i_rd16x16, a->l1.i_rd16x16, a->i_rd16x16bi };
