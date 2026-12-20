@@ -118,6 +118,12 @@ typedef struct
     int b_direct_available;
     int b_early_terminate;
 
+    /* non-local motion estimation, see nlme.c */
+    int i_mv_qp;        /* qp whose lambda prices mvs and refs */
+    int i_lambda2_copy; /* RD lambda for macroblocks in the copy regime */
+    int b_nlme_rd;      /* arbitrate the final decision of copy regime macroblocks */
+    int b_copy_regime;
+
 } x264_mb_analysis_t;
 
 /* TODO: calculate CABAC costs */
@@ -244,19 +250,29 @@ void x264_analyse_weight_frame( x264_t *h, int end )
     }
 }
 
+#include "nlme.c"
+
 /* initialize an array of lambda*nbits for all possible mvs */
 static void mb_analyse_load_costs( x264_t *h, x264_mb_analysis_t *a )
 {
-    a->p_cost_mv = h->cost_mv[a->i_qp];
-    a->p_cost_ref[0] = h->cost_table->ref[a->i_qp][x264_clip3(h->sh.i_num_ref_idx_l0_active-1,0,2)];
-    a->p_cost_ref[1] = h->cost_table->ref[a->i_qp][x264_clip3(h->sh.i_num_ref_idx_l1_active-1,0,2)];
+    a->p_cost_mv = h->cost_mv[a->i_mv_qp];
+    a->p_cost_ref[0] = h->cost_table->ref[a->i_mv_qp][x264_clip3(h->sh.i_num_ref_idx_l0_active-1,0,2)];
+    a->p_cost_ref[1] = h->cost_table->ref[a->i_mv_qp][x264_clip3(h->sh.i_num_ref_idx_l1_active-1,0,2)];
 }
 
 static void mb_analyse_init_qp( x264_t *h, x264_mb_analysis_t *a, int qp )
 {
     int effective_chroma_qp = h->chroma_qp_table[SPEC_QP(qp)] + X264_MAX( qp - QP_MAX_SPEC, 0 );
-    a->i_lambda = x264_lambda_tab[qp];
+    int mv_qp = qp;
     a->i_lambda2 = x264_lambda2_tab[qp];
+    a->i_lambda2_copy = a->i_lambda2;
+    if( h->param.analyse.b_nlme && h->sh.i_type == SLICE_TYPE_P )
+    {
+        mv_qp = X264_MAX( qp - nlme_qp_offset( h ), X264_MIN( h->param.rc.i_qp_min, QP_MAX_SPEC ) );
+        if( a->b_nlme_rd )
+            a->i_lambda2_copy = x264_lambda2_tab[mv_qp];
+    }
+    a->i_lambda = x264_lambda_tab[mv_qp];
 
     h->mb.b_trellis = h->param.analyse.i_trellis > 1 && a->i_mbrd;
     if( h->param.analyse.i_trellis )
@@ -266,7 +282,7 @@ static void mb_analyse_init_qp( x264_t *h, x264_mb_analysis_t *a, int qp )
         h->mb.i_trellis_lambda2[1][0] = x264_trellis_lambda2_tab[0][effective_chroma_qp];
         h->mb.i_trellis_lambda2[1][1] = x264_trellis_lambda2_tab[1][effective_chroma_qp];
     }
-    h->mb.i_psy_rd_lambda = a->i_lambda;
+    h->mb.i_psy_rd_lambda = x264_lambda_tab[qp];
     /* Adjusting chroma lambda based on QP offset hurts PSNR but improves visual quality. */
     int chroma_offset_idx = X264_MIN( qp-effective_chroma_qp+12, MAX_CHROMA_LAMBDA_OFFSET );
     h->mb.i_chroma_lambda2_offset = h->param.analyse.b_psy ? x264_chroma_lambda2_offset_tab[chroma_offset_idx] : 256;
@@ -288,6 +304,7 @@ static void mb_analyse_init_qp( x264_t *h, x264_mb_analysis_t *a, int qp )
     }
 
     a->i_qp = h->mb.i_qp = qp;
+    a->i_mv_qp = X264_MIN( mv_qp, qp );
     h->mb.i_chroma_qp = h->chroma_qp_table[qp];
 }
 
@@ -301,6 +318,9 @@ static void mb_analyse_init( x264_t *h, x264_mb_analysis_t *a, int qp )
     a->i_mbrd = (subme>=6) + (subme>=8) + (h->param.analyse.i_subpel_refine>=10);
     h->mb.b_deblock_rdo = h->param.analyse.i_subpel_refine >= 9 && h->sh.i_disable_deblocking_filter_idc != 1;
     a->b_early_terminate = h->param.analyse.i_subpel_refine < 11;
+    a->b_nlme_rd = h->param.analyse.b_nlme && h->sh.i_type == SLICE_TYPE_P && a->i_mbrd && !h->mb.i_psy_rd &&
+                   !PARAM_INTERLACED && !h->param.b_sliced_threads;
+    a->b_copy_regime = 0;
 
     mb_analyse_init_qp( h, a, qp );
 
@@ -1315,6 +1335,14 @@ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
 
     x264_macroblock_cache_ref( h, 0, 0, 4, 4, 0, a->l0.me16x16.i_ref );
     assert( a->l0.me16x16.mv[1] <= h->mb.mv_max_spel[1] || h->i_thread_frames == 1 );
+
+    if( a->b_nlme_rd )
+    {
+        int satd = a->l0.me16x16.cost - a->l0.me16x16.cost_mv - a->l0.me16x16.i_ref_cost;
+        a->b_copy_regime = satd < NLME_COPY_THRESH * x264_lambda_tab[h->mb.i_qp];
+        if( a->b_copy_regime )
+            a->i_lambda2 = a->i_lambda2_copy;
+    }
 
     h->mb.i_type = P_L0;
     if( a->i_mbrd )
@@ -3225,6 +3253,14 @@ skip_analysis:
 
             h->mb.i_type = i_type;
 
+            int b_nlme_changed = 0;
+            if( analysis.b_copy_regime && !analysis.b_force_intra && i_type != I_PCM )
+            {
+                b_nlme_changed = nlme_arbitrate( h, &analysis, &i_cost );
+                i_type = h->mb.i_type;
+                i_partition = h->mb.i_partition;
+            }
+
             if( analysis.b_force_intra && !IS_INTRA(i_type) )
             {
                 /* Intra masking: copy fdec to fenc and re-encode the block as intra in order to make it appear as if
@@ -3243,7 +3279,7 @@ skip_analysis:
                 goto intra_analysis;
             }
 
-            if( analysis.i_mbrd >= 2 && h->mb.i_type != I_PCM )
+            if( analysis.i_mbrd >= 2 && h->mb.i_type != I_PCM && !b_nlme_changed )
             {
                 if( IS_INTRA( h->mb.i_type ) )
                 {

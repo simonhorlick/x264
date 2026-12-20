@@ -188,6 +188,7 @@ static const char * const opts_standalone[] =
     "--force-cfr",
     "--mbtree",
     "--mixed-refs",
+    "--nlme",
     "--no-8x8dct",
     "--no-asm",
     "--no-cabac",

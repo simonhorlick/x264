@@ -1393,6 +1393,7 @@ static int validate_parameters( x264_t *h, int b_open )
     BOOLIFY( analyse.b_chroma_me );
     BOOLIFY( analyse.b_mixed_references );
     BOOLIFY( analyse.b_fast_pskip );
+    BOOLIFY( analyse.b_nlme );
     BOOLIFY( analyse.b_dct_decimate );
     BOOLIFY( analyse.b_psy );
     BOOLIFY( analyse.b_psnr );
@@ -1889,6 +1890,7 @@ static int encoder_try_reconfig( x264_t *h, x264_param_t *param, int *rc_reconfi
     COPY( analyse.b_chroma_me );
     COPY( analyse.b_dct_decimate );
     COPY( analyse.b_fast_pskip );
+    COPY( analyse.b_nlme );
     COPY( analyse.b_mixed_references );
     COPY( analyse.f_psy_rd );
     COPY( analyse.f_psy_trellis );
