@@ -3032,6 +3032,9 @@ intra_analysis:
                 if( skip_invalid )
                     // FIXME don't need to check this if the reference frame is done
                     {}
+                else if( analysis.b_nlme_rd )
+                    /* Early skip is the greedy shortcut; with nlme, skip is decided by nlme_arbitrate. */
+                    {}
                 else if( h->param.analyse.i_subpel_refine >= 3 )
                     analysis.b_try_skip = 1;
                 else if( h->mb.i_mb_type_left[0] == P_SKIP ||

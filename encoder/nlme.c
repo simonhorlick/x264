@@ -37,6 +37,8 @@
  *     and coding one of the vectors found in the neighbourhood (including the lookahead's
  *     motion for this block and for its dependents).  Each option is scored by its real RD
  *     cost plus an estimate of what the dependents then pay (nlme_future_cost).
+ *     Early P_SKIP detection is the greedy shortcut around exactly this decision, so it is
+ *     not used: skip is chosen by the arbitration instead.
  *
  * Part 2 needs RD mode decision (subme >= 6) and is skipped with psy-RD, whose RD cost
  * deliberately departs from the distortion this reasoning is about. */
