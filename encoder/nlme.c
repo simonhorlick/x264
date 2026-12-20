@@ -47,7 +47,18 @@
  *     macroblocks are skipped: inside a run of skips, not skipping costs several bits.
  *     B_SKIP is credited with the difference (nlme_bskip_flag_credit).
  *
- * Parts 2 to 4 need RD mode decision (subme >= 6) and are skipped with psy-RD.  Its RD cost
+ *  5. Seeding.  A skipped macroblock in the row with nothing above it inherits its vector
+ *     straight from its left neighbour, and every row below inherits from the rows above, so
+ *     that row decides the skip/direct vectors of the whole frame.  The standard starts it
+ *     with a zero vector, and in B-frames also forces zero wherever the co-located macroblock
+ *     of the next reference is static.  In a pan this leaves most of a B-frame predicted with
+ *     no motion, which each macroblock on its own judges good enough.  So the decision is
+ *     made for the frame: if the frame as a whole gains more from inheriting the dominant
+ *     lookahead motion than seeds cost, that motion is coded wherever the seed row would
+ *     inherit something else (nlme_b_seed), and P macroblocks moving with their frame's
+ *     dominant motion are charged for being left static (nlme_static_penalty).
+ *
+ * Parts 2 to 5 need RD mode decision (subme >= 6) and are skipped with psy-RD.  Its RD cost
  * deliberately departs from the distortion this reasoning is about, and its strength was
  * tuned with the skip flag left out. */
 
@@ -69,6 +80,12 @@
 #define NLME_B_CODED_BITS 12
 /* B-frames: only options within this many bits of the RD winner are arbitrated. */
 #define NLME_B_REACH_BITS 64
+/* Seeding: a dominant motion must be the lookahead vector of at least this share of the frame. */
+#define NLME_SEED_MIN_SHARE 15
+/* Seeding: tolerance, in qpel, between an inherited vector and the seed. */
+#define NLME_SEED_TOLERANCE 3
+/* Seeding: at least this share of the sampled macroblocks must move with the dominant motion. */
+#define NLME_SEED_MIN_AGREE 40
 
 static int nlme_qp_offset( x264_t *h )
 {
@@ -286,6 +303,86 @@ static void nlme_init( x264_t *h, nlme_t *n )
             nlme_add_vector( n, mv );
 }
 
+static int nlme_cmp_u32( const void *a, const void *b )
+{
+    uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The most common lookahead vector of the frame towards the nearest reference of a list, in
+ * fullres qpel, if it is common enough. */
+static int nlme_dominant_mv( x264_t *h, int list, int16_t mv[2] )
+{
+    if( !h->frames.b_have_lowres || !h->i_ref[list] )
+        return 0;
+    int idx = list ? h->fref[1][0]->i_frame - h->fenc->i_frame - 1
+                   : h->fenc->i_frame - h->fref[0][0]->i_frame - 1;
+    if( idx < 0 || idx > h->param.i_bframe || h->fenc->lowres_mvs[list][idx][0][0] == 0x7fff )
+        return 0;
+    int n = h->mb.i_mb_count;
+    uint32_t *v = x264_malloc( n * sizeof(uint32_t) );
+    if( !v )
+        return 0;
+    for( int i = 0; i < n; i++ )
+        v[i] = M32( h->fenc->lowres_mvs[list][idx][i] );
+    qsort( v, n, sizeof(uint32_t), nlme_cmp_u32 );
+    uint32_t best = 0;
+    int best_n = 0;
+    for( int i = 0; i < n; )
+    {
+        int j = i;
+        while( j < n && v[j] == v[i] )
+            j++;
+        if( j - i > best_n )
+        {
+            best_n = j - i;
+            best = v[i];
+        }
+        i = j;
+    }
+    x264_free( v );
+    if( best_n * 100 < n * NLME_SEED_MIN_SHARE )
+        return 0;
+    ALIGNED_4( int16_t t[2] );
+    M32( t ) = best;
+    mv[0] = t[0]*2;
+    mv[1] = t[1]*2;
+    return 1;
+}
+
+/* The frame's dominant motion per list, found once per frame. */
+static void nlme_frame_motion( x264_t *h )
+{
+    x264_frame_t *f = h->fenc;
+    if( f->i_nlme_tag == f->i_frame+1 )
+        return;
+    f->i_nlme_tag = f->i_frame+1;
+    f->b_nlme_seed = -1;
+    for( int l = 0; l < 2; l++ )
+        f->nlme_ref[l] = l <= (h->sh.i_type == SLICE_TYPE_B) && nlme_dominant_mv( h, l, f->nlme_mv[l] ) ? 0 : -1;
+}
+
+/* A P macroblock that is (nearly) static on ref 0 sets col_zero_flag for the B-frames that use
+ * this frame as their first list1 reference: their direct vectors are forced to zero there,
+ * which breaks the cascade of inherited motion.  If the macroblock in fact moves with the
+ * frame's dominant motion, by a pixel per frame or more, each of those B-frames then pays for
+ * a coded vector or lives with a wrong one.  Returns that cost if (ref, mv) would cause it. */
+static int nlme_static_penalty( x264_t *h, x264_mb_analysis_t *a, int ref, const int16_t mv[2] )
+{
+    ALIGNED_4( int16_t lmv[2] );
+    int b_frames = X264_MIN( h->param.i_bframe, 3 );
+    if( !b_frames || ref || abs( mv[0] ) > 1 || abs( mv[1] ) > 1 || !nlme_lookahead_mv( h, h->mb.i_mb_xy, lmv ) )
+        return 0;
+    int dist = h->fenc->i_frame - h->fref[0][0]->i_frame;
+    if( abs( lmv[0] ) <= 4*dist && abs( lmv[1] ) <= 4*dist )
+        return 0;
+    nlme_frame_motion( h );
+    x264_frame_t *f = h->fenc;
+    if( f->nlme_ref[0] || abs( lmv[0] - f->nlme_mv[0][0] ) > 2*dist || abs( lmv[1] - f->nlme_mv[0][1] ) > 2*dist )
+        return 0;
+    return (b_frames * NLME_B_CODED_BITS * a->i_lambda2 + 128) >> 8;
+}
+
 /* Arbitrate the final decision of a P macroblock, after the normal RD mode decision has left
  * its choice in h->mb.i_type/i_partition and its RD cost in *p_cost.
  * Returns 1 if the decision was changed, in which case h->mb.i_type/i_partition, *p_cost and
@@ -305,7 +402,7 @@ static int nlme_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_cost )
         cur_ref = a->l0.me16x16.i_ref;
         CP32( cur_mv, a->l0.me16x16.mv );
         /* macroblock_encode already settles coded vs. skipped at the skip vector. */
-        if( !cur_ref && M32( cur_mv ) == M32( pskip ) )
+        if( !cur_ref && M32( cur_mv ) == M32( pskip ) && !nlme_static_penalty( h, a, 0, pskip ) )
             return 0;
     }
 
@@ -326,6 +423,8 @@ static int nlme_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_cost )
     int best = -2; /* -2: keep, -1: skip, >= 0: code that vector */
     int best_cost = *p_cost;
     int64_t best_total = (int64_t)best_cost + (b_future ? nlme_future_cost( h, a, &n, cur_ref, cur_mv ) : 0);
+    if( b_16x16 )
+        best_total += nlme_static_penalty( h, a, cur_ref, cur_mv );
 
     if( h->i_thread_frames == 1 || pskip[1] <= h->mb.mv_max_spel[1] )
     {
@@ -334,7 +433,7 @@ static int nlme_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_cost )
         x264_macroblock_cache_ref( h, 0, 0, 4, 4, 0, 0 );
         x264_macroblock_cache_mv_ptr( h, 0, 0, 4, 4, 0, pskip );
         int cost = rd_cost_mb( h, a->i_lambda2 );
-        int64_t total = cost + (b_future ? nlme_future_cost( h, a, &n, 0, pskip ) : 0);
+        int64_t total = cost + (b_future ? nlme_future_cost( h, a, &n, 0, pskip ) : 0) + nlme_static_penalty( h, a, 0, pskip );
         if( total < best_total )
         {
             best_total = total;
@@ -359,7 +458,7 @@ static int nlme_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_cost )
             x264_macroblock_cache_ref( h, 0, 0, 4, 4, 0, 0 );
             x264_macroblock_cache_mv_ptr( h, 0, 0, 4, 4, 0, mv );
             int cost = rd_cost_mb( h, a->i_lambda2 );
-            int64_t total = cost + nlme_future_cost( h, a, &n, 0, mv );
+            int64_t total = cost + nlme_future_cost( h, a, &n, 0, mv ) + nlme_static_penalty( h, a, 0, mv );
             if( total < best_total )
             {
                 best_total = total;
@@ -572,6 +671,19 @@ static int nlme_b_direct_ssd( x264_t *h, int mb_x, int mb_y, const nlme_bstate_t
     return nlme_b_pred_ssd( h, mb_x, mb_y, ref, mv );
 }
 
+/* The lookahead's motion for a macroblock as a 16x16 prediction: refs (0 or -1) and mvs. */
+static void nlme_b_lookahead_pred( x264_t *h, int mb_xy, int8_t ref[2], int16_t mv[4][2][2] )
+{
+    for( int l = 0; l < 2; l++ )
+    {
+        ref[l] = nlme_b_lookahead_mv( h, l, mb_xy, mv[0][l] ) ? 0 : -1;
+        if( ref[l] < 0 )
+            M32( mv[0][l] ) = 0;
+        for( int i8 = 1; i8 < 4; i8++ )
+            CP32( mv[i8][l], mv[0][l] );
+    }
+}
+
 typedef struct
 {
     int n;
@@ -630,12 +742,122 @@ static void nlme_b_state( nlme_bstate_t *s, int ref0, const int16_t *mv0, int re
     }
 }
 
-/* Among the 16x16 options whose RD cost is known, pick by RD cost plus the dependents' cost.
- * Only acts when the RD winner is itself one of those options. */
-static void nlme_b_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_type, int *p_cost, int i_bskip_cost )
+/* Frame-level seed decision: would the frame as a whole gain more from inheriting the dominant
+ * motion through direct prediction, rather than the zero vector the cascade otherwise starts
+ * from, than it costs to code seeds along the row with nothing above it?  Estimated on a
+ * subsampled grid, over the macroblocks for which skipping with a zero vector is cheaper than
+ * coding the lookahead's motion: those are the ones that would silently keep the wrong motion. */
+static int nlme_b_frame_seed( x264_t *h, x264_mb_analysis_t *a )
+{
+    x264_frame_t *f = h->fenc;
+    nlme_frame_motion( h );
+    if( f->b_nlme_seed >= 0 )
+        return f->b_nlme_seed;
+    f->b_nlme_seed = 0;
+    if( (f->nlme_ref[0] && f->nlme_ref[1]) || !(M32( f->nlme_mv[0] ) | M32( f->nlme_mv[1] )) )
+        return 0;
+    int cap = (NLME_SSD_CAP_BITS * x264_lambda2_tab[h->mb.i_qp] + 128) >> 8;
+    int bits = (NLME_B_CODED_BITS * a->i_lambda2 + 128) >> 8;
+    int8_t zero_ref[2] = { h->i_ref[0] ? 0 : -1, h->i_ref[1] ? 0 : -1 };
+    ALIGNED_ARRAY_8( int16_t, zero_mv,[4],[2][2] ) = {{{0}}};
+    ALIGNED_ARRAY_8( int16_t, seed_mv,[4],[2][2] );
+    for( int i8 = 0; i8 < 4; i8++ )
+        for( int l = 0; l < 2; l++ )
+            CP32( seed_mv[i8][l], f->nlme_mv[l] );
+    int64_t gain = 0;
+    int n = 0, n_agree = 0;
+    for( int mb_y = h->mb.i_mb_y; mb_y < h->mb.i_mb_height; mb_y += 2 )
+        for( int mb_x = (mb_y>>1)&1; mb_x < h->mb.i_mb_width; mb_x += 2 )
+        {
+            int mb_xy = mb_x + mb_y*h->mb.i_mb_stride;
+            if( mb_xy > h->sh.i_last_mb )
+                break;
+            int seeded = nlme_b_pred_ssd( h, mb_x, mb_y, f->nlme_ref, seed_mv );
+            int zero = nlme_b_pred_ssd( h, mb_x, mb_y, zero_ref, zero_mv );
+            /* unusable vectors, or rows the references haven't reconstructed yet (frame threads) */
+            if( seeded < 0 || zero < 0 )
+                continue;
+            int8_t lref[2];
+            ALIGNED_ARRAY_8( int16_t, lmv,[4],[2][2] );
+            nlme_b_lookahead_pred( h, mb_xy, lref, lmv );
+            int coded = lref[0] < 0 && lref[1] < 0 ? -1 : nlme_b_pred_ssd( h, mb_x, mb_y, lref, lmv );
+            coded = X264_MIN( coded < 0 ? cap : coded, cap ) + bits;
+            /* Only macroblocks that would settle for the zero vector count.  One that would
+             * code its own motion anyway hands that on, and needs no seed. */
+            if( zero <= coded )
+                gain += zero - X264_MIN( seeded, coded );
+            int b_agree = 1;
+            for( int l = 0; l < 2; l++ )
+                if( !lref[l] && !f->nlme_ref[l] )
+                    b_agree &= abs( lmv[0][l][0] - f->nlme_mv[l][0] ) <= 4 && abs( lmv[0][l][1] - f->nlme_mv[l][1] ) <= 4;
+            n_agree += b_agree;
+            n++;
+        }
+    if( n < 8 )
+        return 0;
+    int n_left = h->sh.i_last_mb + 1 - h->mb.i_mb_xy;
+    f->b_nlme_seed = gain * n_left / n > (int64_t)h->mb.i_mb_width * bits && n_agree * 100 >= n * NLME_SEED_MIN_AGREE;
+    return f->b_nlme_seed;
+}
+
+/* Is this macroblock on the seed row (nothing above it), in a frame worth seeding, about to
+ * inherit something other than the frame's dominant motion? */
+static int nlme_b_misseeded( x264_t *h, x264_mb_analysis_t *a )
+{
+    if( (h->mb.i_neighbour & MB_TOP) || !h->sh.b_direct_spatial_mv_pred || !a->b_direct_available ||
+        !nlme_b_frame_seed( h, a ) )
+        return 0;
+    x264_frame_t *f = h->fenc;
+    for( int l = 0; l < 2; l++ )
+        if( !f->nlme_ref[l] && !h->mb.cache.direct_ref[l][0] &&
+            ( abs( h->mb.cache.direct_mv[l][0][0] - f->nlme_mv[l][0] ) > NLME_SEED_TOLERANCE ||
+              abs( h->mb.cache.direct_mv[l][0][1] - f->nlme_mv[l][1] ) > NLME_SEED_TOLERANCE ) )
+            return 1;
+    return 0;
+}
+
+static void analyse_update_cache( x264_t *h, x264_mb_analysis_t *a );
+
+/* Code the frame's dominant motion in a mis-seeded macroblock, as the 16x16 type that uses the
+ * lists it exists for.  Returns 1 if it could be done; *p_type and *p_cost then describe it. */
+static int nlme_b_seed( x264_t *h, x264_mb_analysis_t *a, int *p_type, int *p_cost )
+{
+    x264_frame_t *f = h->fenc;
+    int type = !f->nlme_ref[0] && !f->nlme_ref[1] ? B_BI_BI : !f->nlme_ref[0] ? B_L0_L0 : B_L1_L1;
+    x264_me_t *m[2] = { type == B_BI_BI ? &a->l0.bi16x16 : &a->l0.me16x16,
+                        type == B_BI_BI ? &a->l1.bi16x16 : &a->l1.me16x16 };
+    for( int l = 0; l < 2; l++ )
+    {
+        if( f->nlme_ref[l] )
+            continue;
+        /* the me structs are set up for the ref they were searched on */
+        if( m[l]->i_ref ||
+            f->nlme_mv[l][0] < h->mb.mv_min_spel[0] || f->nlme_mv[l][0] > h->mb.mv_max_spel[0] ||
+            f->nlme_mv[l][1] < h->mb.mv_min_spel[1] || f->nlme_mv[l][1] > h->mb.mv_max_spel[1] )
+            return 0;
+    }
+    for( int l = 0; l < 2; l++ )
+        if( !f->nlme_ref[l] )
+            CP32( m[l]->mv, f->nlme_mv[l] );
+    h->mb.i_type = type;
+    h->mb.i_partition = D_16x16;
+    analyse_update_cache( h, a );
+    *p_cost = rd_cost_mb( h, a->i_lambda2 );
+    *p_type = type;
+    return 1;
+}
+
+/* Final arbitration of a B macroblock.  A mis-seeded one codes the seed.  Otherwise, if the RD
+ * winner is a 16x16 option, pick among the 16x16 options whose RD cost is known by RD cost plus
+ * the dependents' cost.  Returns 1 if *p_type and *p_cost now describe a 16x16 type. */
+static int nlme_b_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_type, int *p_cost, int i_partition, int i_bskip_cost )
 {
     if( !h->sh.b_direct_spatial_mv_pred || !a->b_direct_available )
-        return;
+        return 0;
+    if( nlme_b_misseeded( h, a ) && nlme_b_seed( h, a, p_type, p_cost ) )
+        return 1;
+    if( i_partition != D_16x16 )
+        return 0;
     static const uint8_t type[5] = { B_SKIP, B_DIRECT, B_L0_L0, B_L1_L1, B_BI_BI };
     int cost[5] = { i_bskip_cost, a->i_rd16x16direct, a->l0.i_rd16x16, a->l1.i_rd16x16, a->i_rd16x16bi };
     nlme_bstate_t state[5];
@@ -657,12 +879,12 @@ static void nlme_b_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_type, int
     for( int i = 0; i < 5; i++ )
         n_reach += cost[i] <= reach;
     if( n_reach < 2 )
-        return;
+        return 0;
 
     nlme_bdeps_t d;
     nlme_b_init( h, a, &d );
     if( !d.n )
-        return;
+        return 0;
     int64_t best = INT64_MAX;
     int best_i = -1, f_direct = -1;
     for( int i = 0; i < 5; i++ )
@@ -684,9 +906,9 @@ static void nlme_b_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_type, int
             best_i = i;
         }
     }
-    if( best_i >= 0 )
-    {
-        *p_type = type[best_i];
-        *p_cost = cost[best_i];
-    }
+    if( best_i < 0 )
+        return 0;
+    *p_type = type[best_i];
+    *p_cost = cost[best_i];
+    return 1;
 }

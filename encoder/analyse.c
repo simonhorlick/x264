@@ -3387,6 +3387,9 @@ skip_analysis:
                 i_bskip_cost = ssd_mb( h );
                 /* 6 = minimum cavlc cost of a non-skipped MB */
                 b_skip = h->mb.b_skip_mc = i_bskip_cost <= ((6 * analysis.i_lambda2 + 128) >> 8);
+                /* a mis-seeded macroblock must reach nlme_b_arbitrate */
+                if( b_skip && analysis.b_nlme_rd && nlme_b_misseeded( h, &analysis ) )
+                    b_skip = h->mb.b_skip_mc = 0;
                 i_bskip_cost -= nlme_bskip_flag_credit( h, &analysis, i_bskip_cost );
             }
             else if( !h->mb.b_direct_auto_write )
@@ -3444,7 +3447,8 @@ skip_analysis:
             if( analysis.i_mbrd && analysis.b_early_terminate && analysis.i_cost16x16direct <= i_cost * 33/32 )
             {
                 mb_analyse_b_rd( h, &analysis, i_cost );
-                if( i_bskip_cost < analysis.i_rd16x16direct &&
+                if( !(analysis.b_nlme_rd && nlme_b_misseeded( h, &analysis )) &&
+                    i_bskip_cost < analysis.i_rd16x16direct &&
                     i_bskip_cost < analysis.i_rd16x16bi &&
                     i_bskip_cost < analysis.l0.i_rd16x16 &&
                     i_bskip_cost < analysis.l1.i_rd16x16 )
@@ -3624,8 +3628,8 @@ skip_analysis:
                 COPY3_IF_LT( i_cost, analysis.i_rd8x16bi, i_type, analysis.i_mb_type8x16, i_partition, D_8x16 );
                 COPY3_IF_LT( i_cost, analysis.i_rd8x8bi, i_type, B_8x8, i_partition, D_8x8 );
 
-                if( analysis.b_nlme_rd && i_partition == D_16x16 )
-                    nlme_b_arbitrate( h, &analysis, &i_type, &i_cost, i_bskip_cost );
+                if( analysis.b_nlme_rd && nlme_b_arbitrate( h, &analysis, &i_type, &i_cost, i_partition, i_bskip_cost ) )
+                    i_partition = D_16x16;
 
                 h->mb.i_type = i_type;
                 h->mb.i_partition = i_partition;
