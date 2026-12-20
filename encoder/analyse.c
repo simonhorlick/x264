@@ -122,6 +122,7 @@ typedef struct
     int i_mv_qp;        /* qp whose lambda prices mvs and refs */
     int i_lambda2_copy; /* RD lambda for macroblocks in the copy regime */
     int b_nlme_rd;      /* arbitrate the final decision of copy regime macroblocks */
+    int b_nlme_seeded;  /* this macroblock carries a seed: its vectors must stay as chosen */
     int b_copy_regime;
 
 } x264_mb_analysis_t;
@@ -321,6 +322,7 @@ static void mb_analyse_init( x264_t *h, x264_mb_analysis_t *a, int qp )
     a->b_nlme_rd = h->param.analyse.b_nlme && h->sh.i_type != SLICE_TYPE_I && a->i_mbrd && !h->mb.i_psy_rd &&
                    !PARAM_INTERLACED && !h->param.b_sliced_threads;
     a->b_copy_regime = 0;
+    a->b_nlme_seeded = 0;
 
     mb_analyse_init_qp( h, a, qp );
 
@@ -3670,10 +3672,10 @@ skip_analysis:
 
             if( analysis.i_mbrd >= 2 && IS_INTRA( i_type ) && i_type != I_PCM )
                 intra_rd_refine( h, &analysis );
-            if( h->mb.i_subpel_refine >= 5 )
+            if( h->mb.i_subpel_refine >= 5 && !analysis.b_nlme_seeded )
                 refine_bidir( h, &analysis );
 
-            if( analysis.i_mbrd >= 2 && i_type > B_DIRECT && i_type < B_SKIP )
+            if( analysis.i_mbrd >= 2 && i_type > B_DIRECT && i_type < B_SKIP && !analysis.b_nlme_seeded )
             {
                 int i_biweight;
                 analyse_update_cache( h, &analysis );

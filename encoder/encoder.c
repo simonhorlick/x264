@@ -3584,6 +3584,11 @@ int     x264_encoder_encode( x264_t *h,
     /* build ref list 0/1 */
     reference_build_list( h, h->fdec->i_poc );
 
+    if( h->fdec->nlme_src && h->frames.b_have_lowres )
+        for( int y = 0; y < h->fenc->i_lines_lowres; y++ )
+            memcpy( h->fdec->nlme_src + y*h->fenc->i_width_lowres, h->fenc->lowres[0] + y*h->fenc->i_stride_lowres,
+                    h->fenc->i_width_lowres * SIZEOF_PIXEL );
+
     /* ---------------------- Write the bitstream -------------------------- */
     /* Init bitstream context */
     if( h->param.b_sliced_threads )

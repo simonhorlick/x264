@@ -107,6 +107,8 @@ typedef struct x264_frame
     int     b_nlme_seed;        /* -1: not decided yet */
     int8_t  nlme_ref[2];        /* 0 if the list has a dominant motion, else -1 */
     ALIGNED_4( int16_t nlme_mv[2][2] );
+    pixel   *nlme_src;          /* fdec only: copy of the source's lowres plane, so that frame-level
+                                 * estimates don't depend on how far reconstruction has got */
     uint8_t *field;
     uint8_t *effective_qp;
 
