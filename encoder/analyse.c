@@ -3387,6 +3387,7 @@ skip_analysis:
                 i_bskip_cost = ssd_mb( h );
                 /* 6 = minimum cavlc cost of a non-skipped MB */
                 b_skip = h->mb.b_skip_mc = i_bskip_cost <= ((6 * analysis.i_lambda2 + 128) >> 8);
+                i_bskip_cost -= nlme_bskip_run_credit( h, &analysis, i_bskip_cost );
             }
             else if( !h->mb.b_direct_auto_write )
             {

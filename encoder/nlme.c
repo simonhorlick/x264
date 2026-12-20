@@ -40,8 +40,13 @@
  *     Early P_SKIP detection is the greedy shortcut around exactly this decision, so it is
  *     not used: skip is chosen by the arbitration instead.
  *
- * Part 2 needs RD mode decision (subme >= 6) and is skipped with psy-RD, whose RD cost
- * deliberately departs from the distortion this reasoning is about. */
+ *  3. In B-frames a skipped macroblock hands its direct vectors on in the same way, so
+ *     coding a macroblock in the middle of a run of skips costs its neighbours as well.
+ *     B_SKIP gets a small credit when the left and top macroblocks are both skipped
+ *     (nlme_bskip_run_credit).
+ *
+ * Parts 2 and 3 need RD mode decision (subme >= 6) and are skipped with psy-RD, whose RD
+ * cost deliberately departs from the distortion this reasoning is about. */
 
 /* Lambda used for P-frame motion decisions is the one of (qp - NLME_QP_OFFSET).  MB-tree has
  * already lowered qp where it expects propagation, so give back half of that. */
@@ -57,6 +62,9 @@
  * residual whatever it predicts from, so error beyond this many bits' worth is not inherited. */
 #define NLME_SSD_CAP_BITS 128
 #define NLME_MAX_VECTORS 10
+/* Credit, in bits, for continuing a run of B_SKIP.  In bits rather than as a fraction of the
+ * distortion so that it fades at low qp, where breaking a run to code residual is worth it. */
+#define NLME_BSKIP_RUN_BITS 4
 
 static int nlme_qp_offset( x264_t *h )
 {
@@ -64,6 +72,14 @@ static int nlme_qp_offset( x264_t *h )
     if( h->param.rc.b_mb_tree && h->fdec->b_kept_as_ref )
         offset -= NLME_TREE_SCALE * (h->fenc->f_qp_offset_aq[h->mb.i_mb_xy] - h->fenc->f_qp_offset[h->mb.i_mb_xy]);
     return x264_clip3( (int)floorf( offset + .5f ), 0, NLME_QP_OFFSET );
+}
+
+static int nlme_bskip_run_credit( x264_t *h, x264_mb_analysis_t *a, int i_bskip_cost )
+{
+    if( !h->param.analyse.b_nlme || h->mb.i_psy_rd ||
+        h->mb.i_mb_type_left[0] != B_SKIP || h->mb.i_mb_type_top != B_SKIP )
+        return 0;
+    return X264_MIN( i_bskip_cost, (NLME_BSKIP_RUN_BITS * a->i_lambda2 + 128) >> 8 );
 }
 
 typedef struct
