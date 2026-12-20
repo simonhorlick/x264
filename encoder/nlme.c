@@ -85,7 +85,7 @@
 /* Seeding: tolerance, in qpel, between an inherited vector and the seed. */
 #define NLME_SEED_TOLERANCE 3
 /* Seeding: at least this share of the sampled macroblocks must move with the dominant motion. */
-#define NLME_SEED_MIN_AGREE 60
+#define NLME_SEED_MIN_AGREE 40
 
 static int nlme_qp_offset( x264_t *h )
 {
@@ -272,6 +272,8 @@ static int nlme_future_cost( x264_t *h, x264_mb_analysis_t *a, nlme_t *n, int cu
     return (cost * NLME_FUTURE_WEIGHT + 128) >> 8;
 }
 
+static void nlme_frame_motion( x264_t *h );
+
 static void nlme_init( x264_t *h, nlme_t *n )
 {
     static const int8_t dependents[3][2] = { {1,0}, {-1,1}, {0,1} };
@@ -298,6 +300,9 @@ static void nlme_init( x264_t *h, nlme_t *n )
             nlme_add_vector( n, h->mb.cache.mv[0][X264_SCAN8_0 + neighbours[i]] );
     if( nlme_lookahead_mv( h, h->mb.i_mb_xy, mv ) )
         nlme_add_vector( n, mv );
+    nlme_frame_motion( h );
+    if( !h->fenc->nlme_ref[0] )
+        nlme_add_vector( n, h->fenc->nlme_mv[0] );
     for( int i = 0; i < n->n; i++ )
         if( nlme_lookahead_mv( h, n->mb_x[i] + n->mb_y[i]*h->mb.i_mb_stride, mv ) )
             nlme_add_vector( n, mv );
@@ -309,8 +314,10 @@ static int nlme_cmp_u32( const void *a, const void *b )
     return x < y ? -1 : x > y;
 }
 
-/* The most common lookahead vector of the frame towards the nearest reference of a list, in
- * fullres qpel, if it is common enough. */
+/* The frame's dominant motion towards the nearest reference of a list, in fullres qpel: the
+ * lookahead vector with the most macroblocks within one lowres qpel step of it, if that is
+ * enough of the frame.  The tolerance matters: the lookahead's vectors jitter around the true
+ * motion, while a still region reports exactly zero and would otherwise win the count. */
 static int nlme_dominant_mv( x264_t *h, int list, int16_t mv[2] )
 {
     if( !h->frames.b_have_lowres || !h->i_ref[list] )
@@ -319,34 +326,56 @@ static int nlme_dominant_mv( x264_t *h, int list, int16_t mv[2] )
                    : h->fenc->i_frame - h->fref[0][0]->i_frame - 1;
     if( idx < 0 || idx > h->param.i_bframe || h->fenc->lowres_mvs[list][idx][0][0] == 0x7fff )
         return 0;
+    int16_t (*lmv)[2] = h->fenc->lowres_mvs[list][idx];
     int n = h->mb.i_mb_count;
     uint32_t *v = x264_malloc( n * sizeof(uint32_t) );
     if( !v )
         return 0;
     for( int i = 0; i < n; i++ )
-        v[i] = M32( h->fenc->lowres_mvs[list][idx][i] );
+        v[i] = M32( lmv[i] );
     qsort( v, n, sizeof(uint32_t), nlme_cmp_u32 );
-    uint32_t best = 0;
-    int best_n = 0;
+    /* the few most frequent exact values are the candidates */
+    uint32_t cand[4] = {0};
+    int cand_n[4] = {0};
     for( int i = 0; i < n; )
     {
         int j = i;
         while( j < n && v[j] == v[i] )
             j++;
-        if( j - i > best_n )
-        {
-            best_n = j - i;
-            best = v[i];
-        }
+        for( int k = 0; k < 4; k++ )
+            if( j - i > cand_n[k] )
+            {
+                for( int m = 3; m > k; m-- )
+                {
+                    cand[m] = cand[m-1];
+                    cand_n[m] = cand_n[m-1];
+                }
+                cand[k] = v[i];
+                cand_n[k] = j - i;
+                break;
+            }
         i = j;
     }
     x264_free( v );
-    if( best_n * 100 < n * NLME_SEED_MIN_SHARE )
+    int best_near = 0;
+    ALIGNED_4( int16_t best[2] ) = {0};
+    for( int k = 0; k < 4 && cand_n[k]; k++ )
+    {
+        ALIGNED_4( int16_t t[2] );
+        M32( t ) = cand[k];
+        int near = 0;
+        for( int i = 0; i < n; i++ )
+            near += abs( lmv[i][0] - t[0] ) <= 1 && abs( lmv[i][1] - t[1] ) <= 1;
+        if( near > best_near )
+        {
+            best_near = near;
+            CP32( best, t );
+        }
+    }
+    if( best_near * 100 < n * NLME_SEED_MIN_SHARE )
         return 0;
-    ALIGNED_4( int16_t t[2] );
-    M32( t ) = best;
-    mv[0] = t[0]*2;
-    mv[1] = t[1]*2;
+    mv[0] = best[0]*2;
+    mv[1] = best[1]*2;
     return 1;
 }
 
@@ -772,11 +801,17 @@ static int nlme_b_frame_seed( x264_t *h, x264_mb_analysis_t *a )
     if( f->b_nlme_seed >= 0 )
         return f->b_nlme_seed;
     f->b_nlme_seed = 0;
-    if( (f->nlme_ref[0] && f->nlme_ref[1]) || !(M32( f->nlme_mv[0] ) | M32( f->nlme_mv[1] )) )
-        return 0;
+    /* the dominant motion has to be a pixel per frame or more in some list */
+    int b_moving = 0;
     for( int l = 0; l < 2; l++ )
+    {
         if( !h->fref[l][0]->nlme_src )
             return 0;
+        int dist = l ? h->fref[1][0]->i_frame - f->i_frame : f->i_frame - h->fref[0][0]->i_frame;
+        b_moving |= !f->nlme_ref[l] && (abs( f->nlme_mv[l][0] ) >= 4*dist || abs( f->nlme_mv[l][1] ) >= 4*dist);
+    }
+    if( !b_moving )
+        return 0;
     int cap = (NLME_SSD_CAP_BITS * x264_lambda2_tab[h->mb.i_qp] + 128) >> 8;
     int bits = (NLME_B_CODED_BITS * a->i_lambda2 + 128) >> 8;
     static const int8_t zero_ref[2] = { 0, 0 };
@@ -797,8 +832,10 @@ static int nlme_b_frame_seed( x264_t *h, x264_mb_analysis_t *a )
                 lref[l] = nlme_b_lookahead_mv( h, l, mb_xy, lmv[l] ) ? 0 : -1;
             int coded = lref[0] < 0 && lref[1] < 0 ? cap : X264_MIN( nlme_src_ssd( h, mb_x, mb_y, lref, lmv ), cap );
             coded += bits;
-            /* Only macroblocks that would settle for the zero vector count.  One that would
-             * code its own motion anyway hands that on, and needs no seed. */
+            /* Only macroblocks that would settle for the zero vector, and are better off with
+             * the dominant motion, count.  One that would code its own motion hands that on
+             * and needs no seed, and so does a region that really is still: its zero vectors
+             * spread inwards from its edge the same way. */
             if( zero <= coded )
                 gain += zero - X264_MIN( seeded, coded );
             int b_agree = 1;
