@@ -147,6 +147,20 @@ static int nlme_lookahead_mv( x264_t *h, int mb_xy, int16_t mv[2] )
     return 1;
 }
 
+/* The psy-RD part of the distortion of a prediction, as ssd_plane measures it, so that a
+ * dependent's estimate is in the same terms as the RD costs it is added to. */
+static int nlme_psy( x264_t *h, int size, pixel *pred, intptr_t i_pred, pixel *fenc, intptr_t i_fenc )
+{
+    if( !h->mb.i_psy_rd )
+        return 0;
+    uint64_t pred_acs = h->pixf.hadamard_ac[size]( pred, i_pred );
+    uint64_t fenc_acs = h->pixf.hadamard_ac[size]( fenc, i_fenc );
+    int satd = ( abs( (int32_t)pred_acs - (int32_t)fenc_acs )
+               + abs( (int32_t)(pred_acs>>32) - (int32_t)(fenc_acs>>32) ) ) >> 1;
+    int64_t psy = ((int64_t)satd * h->mb.i_psy_rd * h->mb.i_psy_rd_lambda + 128) >> 8;
+    return X264_MIN( psy, COST_MAX/4 );
+}
+
 static int nlme_dependent_ssd( x264_t *h, nlme_t *n, int i, int k )
 {
     if( n->ssd[i][k] != -2 )
@@ -168,7 +182,8 @@ static int nlme_dependent_ssd( x264_t *h, nlme_t *n, int i, int k )
                       ref->filtered[0][2]+offset, ref->filtered[0][3]+offset };
     h->mc.mc_luma( pix, 16, src, stride, mv[0], mv[1], 16, 16, &h->sh.weight[0][0] );
     pixel *fenc = h->fenc->plane[0] + 16*mb_x + 16*mb_y*h->fenc->i_stride[0];
-    return n->ssd[i][k] = h->pixf.ssd[PIXEL_16x16]( fenc, h->fenc->i_stride[0], pix, 16 );
+    return n->ssd[i][k] = h->pixf.ssd[PIXEL_16x16]( fenc, h->fenc->i_stride[0], pix, 16 )
+                        + nlme_psy( h, PIXEL_16x16, pix, 16, fenc, h->fenc->i_stride[0] );
 }
 
 /* Ref and mv of 4x4 block (bx,by) as a dependent will see them.  The current macroblock is
@@ -609,7 +624,8 @@ static int nlme_b_pred_ssd( x264_t *h, int mb_x, int mb_y, int8_t ref[2], int16_
         if( n == 2 )
             h->mc.avg[PIXEL_8x8]( pix[0], 16, pix[0], 16, pix[1], 16, h->mb.bipred_weight[ref[0]][ref[1]] );
         pixel *fenc = h->fenc->plane[0] + x + y*h->fenc->i_stride[0];
-        ssd += h->pixf.ssd[PIXEL_8x8]( fenc, h->fenc->i_stride[0], pix[0], 16 );
+        ssd += h->pixf.ssd[PIXEL_8x8]( fenc, h->fenc->i_stride[0], pix[0], 16 )
+             + nlme_psy( h, PIXEL_8x8, pix[0], 16, fenc, h->fenc->i_stride[0] );
     }
     return ssd;
 }

@@ -271,7 +271,8 @@ static void mb_analyse_init_qp( x264_t *h, x264_mb_analysis_t *a, int qp )
     if( h->param.analyse.b_nlme && h->sh.i_type == SLICE_TYPE_P )
     {
         mv_qp = X264_MAX( qp - nlme_qp_offset( h ), X264_MIN( h->param.rc.i_qp_min, QP_MAX_SPEC ) );
-        if( a->b_nlme_rd )
+        /* psy-RD already spends extra bits on these macroblocks to keep their detail */
+        if( a->b_nlme_rd && !h->mb.i_psy_rd )
             a->i_lambda2_copy = x264_lambda2_tab[mv_qp];
     }
     a->i_lambda = x264_lambda_tab[mv_qp];
@@ -322,8 +323,7 @@ static void mb_analyse_init( x264_t *h, x264_mb_analysis_t *a, int qp )
     a->b_early_terminate = h->param.analyse.i_subpel_refine < 11;
     a->b_nlme_motion = h->param.analyse.b_nlme && h->sh.i_type != SLICE_TYPE_I && a->i_mbrd &&
                        !PARAM_INTERLACED && !h->param.b_sliced_threads;
-    /* the arbitration compares psy-free estimates, so it stays out of psy-RD decisions */
-    a->b_nlme_rd = a->b_nlme_motion && !h->mb.i_psy_rd;
+    a->b_nlme_rd = a->b_nlme_motion;
     a->b_copy_regime = 0;
     a->b_nlme_seeded = 0;
 
