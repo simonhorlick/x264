@@ -820,7 +820,9 @@ static void slicetype_slice_cost( x264_slicetype_slice_t *s )
 
     /* The edge mbs seem to reduce the predictive quality of the
      * whole frame's score, but are needed for a spatial distribution. */
-    int do_edges = h->param.rc.b_mb_tree || h->param.rc.i_vbv_buffer_size || h->mb.i_mb_width <= 2 || h->mb.i_mb_height <= 2;
+    /* nlme reads the vectors of every macroblock, and seeds along the top row. */
+    int do_edges = h->param.rc.b_mb_tree || h->param.rc.i_vbv_buffer_size || h->param.analyse.b_nlme ||
+                   h->mb.i_mb_width <= 2 || h->mb.i_mb_height <= 2;
 
     int start_y = X264_MIN( h->i_threadslice_end - 1, h->mb.i_mb_height - 2 + do_edges );
     int end_y = X264_MAX( h->i_threadslice_start, 1 - do_edges );
@@ -1913,7 +1915,8 @@ void x264_slicetype_decide( x264_t *h )
 
         slicetype_frame_cost( h, &a, frames, p0, p1, b );
 
-        if( (p0 != p1 || bframes) && h->param.rc.i_vbv_buffer_size )
+        /* nlme needs the B-frames' motion, which a second pass has not searched yet. */
+        if( (p0 != p1 || bframes) && (h->param.rc.i_vbv_buffer_size || (h->param.analyse.b_nlme && h->param.rc.b_stat_read)) )
         {
             /* We need the intra costs for row SATDs. */
             slicetype_frame_cost( h, &a, frames, b, b, b );

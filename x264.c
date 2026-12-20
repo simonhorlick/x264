@@ -827,8 +827,9 @@ static void help( x264_param_t *defaults, int longhelp )
         "                                  - 1: enabled only on the final encode of a MB\n"
         "                                  - 2: enabled on all mode decisions\n", defaults->analyse.i_trellis );
     H2( "      --no-fast-pskip         Disables early SKIP detection on P-frames\n" );
-    H1( "      --nlme                  Non-local motion estimation: decide P-frame motion\n"
-        "                              with the blocks and frames that inherit it in mind\n" );
+    H1( "      --nlme                  Non-local motion estimation: decide motion, skip and\n"
+        "                              direct with the blocks and frames that inherit them\n"
+        "                              in mind\n" );
     H2( "      --no-dct-decimate       Disables coefficient thresholding on P-frames\n" );
     H1( "      --nr <integer>          Noise reduction [%d]\n", defaults->analyse.i_noise_reduction );
     H2( "\n" );

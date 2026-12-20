@@ -27,18 +27,22 @@
  *    copy has is then handed on unchanged to every block, in this and in later frames,
  *    that predicts from it.
  *
- * --nlme accounts for both, in P-frames only:
+ * --nlme accounts for both.  In P-frames:
  *
- *  1. The motion search prices vectors with a lambda below the one implied by the
- *     quantiser (mb_analyse_init_qp), so that a slightly more accurate vector is not
- *     rejected for a few bits that the frames predicting from it would repay.
+ *  1. The analysis before RD (motion search, and with it the SATD-based choice of refs,
+ *     partitions and intra modes, which share a->i_lambda) uses a lambda below the one
+ *     implied by the quantiser (mb_analyse_init_qp), so that a slightly more accurate vector
+ *     is not rejected for a few bits that the frames predicting from it would repay.
  *  2. For macroblocks in the "copy regime" described above, the RD lambda is lowered the
- *     same way, and the final decision is arbitrated between the greedy result, P_SKIP,
+ *     same way (not with psy-RD, which already spends bits there), and the final decision is
+ *     arbitrated between the greedy result, P_SKIP,
  *     and coding one of the vectors found in the neighbourhood (including the lookahead's
  *     motion for this block and for its dependents).  Each option is scored by its real RD
  *     cost plus an estimate of what the dependents then pay (nlme_future_cost).
  *     Early P_SKIP detection is the greedy shortcut around exactly this decision, so it is
  *     not used: skip is chosen by the arbitration instead.
+ *
+ * In B-frames, and across frames:
  *
  *  3. In B-frames with spatial direct prediction, a macroblock's refs and vectors decide what
  *     its dependents get as their direct (and skip) prediction.  The 16x16 options are
@@ -58,9 +62,15 @@
  *     inherit something else (nlme_b_seed), and P macroblocks in a frame with a dominant
  *     motion are charged for being left static (nlme_static_penalty).
  *
- * Parts 2 to 5 need RD mode decision (subme >= 6) and are skipped with psy-RD.  Its RD cost
- * deliberately departs from the distortion this reasoning is about, and its strength was
- * tuned with the skip flag left out. */
+ * Parts 2 to 5 need RD mode decision (subme >= 6), progressive frames and no sliced threads.
+ * With psy-RD the dependents' estimates carry the same psy term as the RD costs they are added
+ * to (nlme_psy); only the skip flag credit of part 4 stays off, as psy-RD's strength was tuned
+ * with that flag left out.
+ *
+ * Parts 2 and 5 use the lookahead's motion vectors, so --nlme keeps the lookahead's motion
+ * search running in a second pass and on the frame's border macroblocks.  With no lookahead
+ * at all (CQP with nothing that needs one) there is no dominant motion: the static penalty
+ * and the seeding do nothing, and the arbitration only has the neighbourhood's vectors. */
 
 /* Lambda used for P-frame motion decisions is the one of (qp - NLME_QP_OFFSET).  MB-tree has
  * already lowered qp where it expects propagation, so give back half of that. */
@@ -84,6 +94,8 @@
 #define NLME_SEED_MIN_SHARE 15
 /* Seeding: tolerance, in qpel, between an inherited vector and the seed. */
 #define NLME_SEED_TOLERANCE 3
+/* Seeding: a seed may cost this many bits more than the choice it replaces. */
+#define NLME_SEED_MAX_BITS 64
 /* Seeding: at least this share of the sampled macroblocks must move with the dominant motion. */
 #define NLME_SEED_MIN_AGREE 40
 
@@ -115,7 +127,8 @@ typedef struct
 {
     int n;                              /* number of dependents */
     int mb_x[3], mb_y[3];
-    int nv;                             /* number of candidate vectors */
+    int nv;                             /* number of vectors */
+    int nc;                             /* the first nc are candidates for the dependents to code */
     int16_t mv[NLME_MAX_VECTORS][2];
     int ssd[3][NLME_MAX_VECTORS];       /* luma ssd of dependent i at mv k. -2: not computed, -1: unusable */
 } nlme_t;
@@ -161,14 +174,10 @@ static int nlme_psy( x264_t *h, int size, pixel *pred, intptr_t i_pred, pixel *f
     return X264_MIN( psy, COST_MAX/4 );
 }
 
-static int nlme_dependent_ssd( x264_t *h, nlme_t *n, int i, int k )
+/* Distortion of macroblock (mb_x,mb_y) predicted from ref 0 at mv, -1 if mv is unusable. */
+static int nlme_mv_ssd( x264_t *h, int mb_x, int mb_y, const int16_t mv[2] )
 {
-    if( n->ssd[i][k] != -2 )
-        return n->ssd[i][k];
     ALIGNED_ARRAY_32( pixel, pix,[16*16] );
-    int mb_x = n->mb_x[i], mb_y = n->mb_y[i];
-    int16_t *mv = n->mv[k];
-    n->ssd[i][k] = -1;
     /* Stay inside the padded reference, and inside what the current row may reference
      * when frame threads are still reconstructing it. */
     if( mv[0] < -4*(16*mb_x + 24) || mv[0] > 4*(16*(h->mb.i_mb_width-1-mb_x) + 24) ||
@@ -182,8 +191,15 @@ static int nlme_dependent_ssd( x264_t *h, nlme_t *n, int i, int k )
                       ref->filtered[0][2]+offset, ref->filtered[0][3]+offset };
     h->mc.mc_luma( pix, 16, src, stride, mv[0], mv[1], 16, 16, &h->sh.weight[0][0] );
     pixel *fenc = h->fenc->plane[0] + 16*mb_x + 16*mb_y*h->fenc->i_stride[0];
-    return n->ssd[i][k] = h->pixf.ssd[PIXEL_16x16]( fenc, h->fenc->i_stride[0], pix, 16 )
-                        + nlme_psy( h, PIXEL_16x16, pix, 16, fenc, h->fenc->i_stride[0] );
+    return h->pixf.ssd[PIXEL_16x16]( fenc, h->fenc->i_stride[0], pix, 16 )
+         + nlme_psy( h, PIXEL_16x16, pix, 16, fenc, h->fenc->i_stride[0] );
+}
+
+static int nlme_dependent_ssd( x264_t *h, nlme_t *n, int i, int k )
+{
+    if( n->ssd[i][k] == -2 )
+        n->ssd[i][k] = nlme_mv_ssd( h, n->mb_x[i], n->mb_y[i], n->mv[k] );
+    return n->ssd[i][k];
 }
 
 /* Ref and mv of 4x4 block (bx,by) as a dependent will see them.  The current macroblock is
@@ -260,15 +276,14 @@ static int nlme_future_cost( x264_t *h, x264_mb_analysis_t *a, nlme_t *n, int cu
         ALIGNED_4( int16_t pskip[2] );
         nlme_predict_dependent( h, n, i, cur_ref, cur_mv, mvp, pskip );
 
+        /* The skip vector is only cached in the list: every option has to be scored against
+         * the same candidates, however many skip vectors the options before it brought. */
         int best = COST_MAX;
         int k = nlme_add_vector( n, pskip );
-        if( k >= 0 )
-        {
-            int ssd = nlme_dependent_ssd( h, n, i, k );
-            if( ssd >= 0 && ssd < cap )
-                best = ssd;
-        }
-        for( k = 0; k < n->nv; k++ )
+        int ssd_skip = k >= 0 ? nlme_dependent_ssd( h, n, i, k ) : nlme_mv_ssd( h, n->mb_x[i], n->mb_y[i], pskip );
+        if( ssd_skip >= 0 && ssd_skip < cap )
+            best = ssd_skip;
+        for( k = 0; k < n->nc; k++ )
         {
             int ssd = nlme_dependent_ssd( h, n, i, k );
             if( ssd < 0 )
@@ -378,12 +393,12 @@ static int nlme_dominant_mv( x264_t *h, int list, int16_t mv[2] )
     {
         ALIGNED_4( int16_t t[2] );
         M32( t ) = cand[k];
-        int near = 0;
+        int n_near = 0;
         for( int i = 0; i < n; i++ )
-            near += abs( lmv[i][0] - t[0] ) <= 1 && abs( lmv[i][1] - t[1] ) <= 1;
-        if( near > best_near )
+            n_near += abs( lmv[i][0] - t[0] ) <= 1 && abs( lmv[i][1] - t[1] ) <= 1;
+        if( n_near > best_near )
         {
-            best_near = near;
+            best_near = n_near;
             CP32( best, t );
         }
     }
@@ -415,7 +430,7 @@ static void nlme_frame_motion( x264_t *h )
 static int nlme_static_penalty( x264_t *h, x264_mb_analysis_t *a, int ref, const int16_t mv[2] )
 {
     int b_frames = X264_MIN( h->param.i_bframe, 3 );
-    if( !a->b_nlme_motion || !b_frames || ref || abs( mv[0] ) > 1 || abs( mv[1] ) > 1 )
+    if( !a->b_nlme_rd || !b_frames || ref || abs( mv[0] ) > 1 || abs( mv[1] ) > 1 )
         return 0;
     nlme_frame_motion( h );
     x264_frame_t *f = h->fenc;
@@ -461,6 +476,7 @@ static int nlme_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_cost )
     }
     /* nlme_future_cost may append to the list; only the vectors gathered so far are candidates. */
     int nv = b_future ? n.nv : 0;
+    n.nc = nv;
 
     int best = -2; /* -2: keep, -1: skip, >= 0: code that vector */
     int best_cost = *p_cost;
@@ -814,8 +830,10 @@ static int nlme_b_frame_seed( x264_t *h, x264_mb_analysis_t *a )
 {
     x264_frame_t *f = h->fenc;
     nlme_frame_motion( h );
-    if( f->b_nlme_seed >= 0 )
+    /* every slice has its own seed row, and is judged on its own macroblocks */
+    if( f->b_nlme_seed >= 0 && f->i_nlme_seed_slice == h->sh.i_first_mb )
         return f->b_nlme_seed;
+    f->i_nlme_seed_slice = h->sh.i_first_mb;
     f->b_nlme_seed = 0;
     /* the dominant motion has to be a pixel per frame or more in some list */
     int b_moving = 0;
@@ -872,7 +890,7 @@ static int nlme_b_frame_seed( x264_t *h, x264_mb_analysis_t *a )
  * inherit something other than the frame's dominant motion? */
 static int nlme_b_misseeded( x264_t *h, x264_mb_analysis_t *a )
 {
-    if( !a->b_nlme_motion || (h->mb.i_neighbour & MB_TOP) || !h->sh.b_direct_spatial_mv_pred || !a->b_direct_available ||
+    if( !a->b_nlme_rd || (h->mb.i_neighbour & MB_TOP) || !h->sh.b_direct_spatial_mv_pred || !a->b_direct_available ||
         !nlme_b_frame_seed( h, a ) )
         return 0;
     x264_frame_t *f = h->fenc;
@@ -887,7 +905,10 @@ static int nlme_b_misseeded( x264_t *h, x264_mb_analysis_t *a )
 static void analyse_update_cache( x264_t *h, x264_mb_analysis_t *a );
 
 /* Code the frame's dominant motion in a mis-seeded macroblock, as the 16x16 type that uses the
- * lists it exists for.  Returns 1 if it could be done; *p_type and *p_cost then describe it. */
+ * lists it exists for.  The frame-level decision assumed a seed costs about a coded vector; a
+ * macroblock where it costs far more than the choice it replaces (a static band along the top
+ * of a panning frame, say) is left alone, and the next one tries again.
+ * Returns 1 if it was done; *p_type and *p_cost then describe it. */
 static int nlme_b_seed( x264_t *h, x264_mb_analysis_t *a, int *p_type, int *p_cost )
 {
     x264_frame_t *f = h->fenc;
@@ -904,13 +925,28 @@ static int nlme_b_seed( x264_t *h, x264_mb_analysis_t *a, int *p_type, int *p_co
             f->nlme_mv[l][1] < h->mb.mv_min_spel[1] || f->nlme_mv[l][1] > h->mb.mv_max_spel[1] )
             return 0;
     }
+    ALIGNED_ARRAY_8( int16_t, old_mv,[2],[2] );
+    int old_type = h->mb.i_type, old_partition = h->mb.i_partition;
     for( int l = 0; l < 2; l++ )
         if( !f->nlme_ref[l] )
+        {
+            CP32( old_mv[l], m[l]->mv );
             CP32( m[l]->mv, f->nlme_mv[l] );
+        }
     h->mb.i_type = type;
     h->mb.i_partition = D_16x16;
     analyse_update_cache( h, a );
-    *p_cost = rd_cost_mb( h, a->i_lambda2 );
+    int cost = rd_cost_mb( h, a->i_lambda2 );
+    if( cost > *p_cost + ((NLME_SEED_MAX_BITS * a->i_lambda2 + 128) >> 8) )
+    {
+        for( int l = 0; l < 2; l++ )
+            if( !f->nlme_ref[l] )
+                CP32( m[l]->mv, old_mv[l] );
+        h->mb.i_type = old_type;
+        h->mb.i_partition = old_partition;
+        return 0;
+    }
+    *p_cost = cost;
     *p_type = type;
     a->b_nlme_seeded = 1;
     return 1;
@@ -925,7 +961,7 @@ static int nlme_b_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_type, int 
         return 0;
     if( nlme_b_misseeded( h, a ) && nlme_b_seed( h, a, p_type, p_cost ) )
         return 1;
-    if( !a->b_nlme_rd || i_partition != D_16x16 )
+    if( i_partition != D_16x16 )
         return 0;
     static const uint8_t type[5] = { B_SKIP, B_DIRECT, B_L0_L0, B_L1_L1, B_BI_BI };
     int cost[5] = { i_bskip_cost, a->i_rd16x16direct, a->l0.i_rd16x16, a->l1.i_rd16x16, a->i_rd16x16bi };

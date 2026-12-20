@@ -1623,7 +1623,10 @@ x264_t *x264_encoder_open( x264_param_t *param, void *api )
           || h->param.i_scenecut_threshold
           || h->param.rc.b_mb_tree
           || h->param.analyse.i_weighted_pred );
-    h->frames.b_have_lowres |= h->param.rc.b_stat_read && h->param.rc.i_vbv_buffer_size > 0;
+    /* nlme works from the lookahead's motion, also in a second pass */
+    h->frames.b_have_lowres |= h->param.rc.b_stat_read && (h->param.rc.i_vbv_buffer_size > 0 || h->param.analyse.b_nlme);
+    if( h->param.analyse.b_nlme && !h->frames.b_have_lowres )
+        x264_log( h, X264_LOG_WARNING, "nlme: no lookahead analysis with these settings, frame-level decisions are off\n" );
     h->frames.b_have_sub8x8_esa = !!(h->param.analyse.inter & X264_ANALYSE_PSUB8x8);
 
     h->frames.i_last_idr =
@@ -1890,7 +1893,6 @@ static int encoder_try_reconfig( x264_t *h, x264_param_t *param, int *rc_reconfi
     COPY( analyse.b_chroma_me );
     COPY( analyse.b_dct_decimate );
     COPY( analyse.b_fast_pskip );
-    COPY( analyse.b_nlme );
     COPY( analyse.b_mixed_references );
     COPY( analyse.f_psy_rd );
     COPY( analyse.f_psy_trellis );
