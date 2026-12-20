@@ -318,7 +318,7 @@ static void mb_analyse_init( x264_t *h, x264_mb_analysis_t *a, int qp )
     a->i_mbrd = (subme>=6) + (subme>=8) + (h->param.analyse.i_subpel_refine>=10);
     h->mb.b_deblock_rdo = h->param.analyse.i_subpel_refine >= 9 && h->sh.i_disable_deblocking_filter_idc != 1;
     a->b_early_terminate = h->param.analyse.i_subpel_refine < 11;
-    a->b_nlme_rd = h->param.analyse.b_nlme && h->sh.i_type == SLICE_TYPE_P && a->i_mbrd && !h->mb.i_psy_rd &&
+    a->b_nlme_rd = h->param.analyse.b_nlme && h->sh.i_type != SLICE_TYPE_I && a->i_mbrd && !h->mb.i_psy_rd &&
                    !PARAM_INTERLACED && !h->param.b_sliced_threads;
     a->b_copy_regime = 0;
 
@@ -3387,7 +3387,7 @@ skip_analysis:
                 i_bskip_cost = ssd_mb( h );
                 /* 6 = minimum cavlc cost of a non-skipped MB */
                 b_skip = h->mb.b_skip_mc = i_bskip_cost <= ((6 * analysis.i_lambda2 + 128) >> 8);
-                i_bskip_cost -= nlme_bskip_run_credit( h, &analysis, i_bskip_cost );
+                i_bskip_cost -= nlme_bskip_flag_credit( h, &analysis, i_bskip_cost );
             }
             else if( !h->mb.b_direct_auto_write )
             {
@@ -3623,6 +3623,9 @@ skip_analysis:
                 COPY3_IF_LT( i_cost, analysis.i_rd16x8bi, i_type, analysis.i_mb_type16x8, i_partition, D_16x8 );
                 COPY3_IF_LT( i_cost, analysis.i_rd8x16bi, i_type, analysis.i_mb_type8x16, i_partition, D_8x16 );
                 COPY3_IF_LT( i_cost, analysis.i_rd8x8bi, i_type, B_8x8, i_partition, D_8x8 );
+
+                if( analysis.b_nlme_rd && i_partition == D_16x16 )
+                    nlme_b_arbitrate( h, &analysis, &i_type, &i_cost, i_bskip_cost );
 
                 h->mb.i_type = i_type;
                 h->mb.i_partition = i_partition;

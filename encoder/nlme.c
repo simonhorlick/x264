@@ -40,13 +40,16 @@
  *     Early P_SKIP detection is the greedy shortcut around exactly this decision, so it is
  *     not used: skip is chosen by the arbitration instead.
  *
- *  3. In B-frames a skipped macroblock hands its direct vectors on in the same way, so
- *     coding a macroblock in the middle of a run of skips costs its neighbours as well.
- *     B_SKIP gets a small credit when the left and top macroblocks are both skipped
- *     (nlme_bskip_run_credit).
+ *  3. In B-frames with spatial direct prediction, a macroblock's refs and vectors decide what
+ *     its dependents get as their direct (and skip) prediction.  The 16x16 options are
+ *     arbitrated by RD cost plus what the dependents then pay (nlme_b_arbitrate).
+ *  4. The RD cost leaves out mb_skip_flag, whose context is whether the left and top
+ *     macroblocks are skipped: inside a run of skips, not skipping costs several bits.
+ *     B_SKIP is credited with the difference (nlme_bskip_flag_credit).
  *
- * Parts 2 and 3 need RD mode decision (subme >= 6) and are skipped with psy-RD, whose RD
- * cost deliberately departs from the distortion this reasoning is about. */
+ * Parts 2 to 4 need RD mode decision (subme >= 6) and are skipped with psy-RD.  Its RD cost
+ * deliberately departs from the distortion this reasoning is about, and its strength was
+ * tuned with the skip flag left out. */
 
 /* Lambda used for P-frame motion decisions is the one of (qp - NLME_QP_OFFSET).  MB-tree has
  * already lowered qp where it expects propagation, so give back half of that. */
@@ -62,9 +65,10 @@
  * residual whatever it predicts from, so error beyond this many bits' worth is not inherited. */
 #define NLME_SSD_CAP_BITS 128
 #define NLME_MAX_VECTORS 10
-/* Credit, in bits, for continuing a run of B_SKIP.  In bits rather than as a fraction of the
- * distortion so that it fades at low qp, where breaking a run to code residual is worth it. */
-#define NLME_BSKIP_RUN_BITS 4
+/* B-frames: bits assumed for a dependent that codes its own motion instead of using direct. */
+#define NLME_B_CODED_BITS 12
+/* B-frames: only options within this many bits of the RD winner are arbitrated. */
+#define NLME_B_REACH_BITS 64
 
 static int nlme_qp_offset( x264_t *h )
 {
@@ -74,12 +78,20 @@ static int nlme_qp_offset( x264_t *h )
     return x264_clip3( (int)floorf( offset + .5f ), 0, NLME_QP_OFFSET );
 }
 
-static int nlme_bskip_run_credit( x264_t *h, x264_mb_analysis_t *a, int i_bskip_cost )
+/* RD cost of coding mb_skip_flag = b_skip for the current macroblock. */
+static int nlme_skip_flag_cost( x264_t *h, int i_lambda2, int b_skip )
 {
-    if( !h->param.analyse.b_nlme || h->mb.i_psy_rd ||
-        h->mb.i_mb_type_left[0] != B_SKIP || h->mb.i_mb_type_top != B_SKIP )
+    int ctx = h->mb.cache.i_neighbour_skip + (h->sh.i_type == SLICE_TYPE_P ? 11 : 24);
+    return ( (uint64_t)x264_cabac_entropy[h->cabac.state[ctx] ^ b_skip] * i_lambda2 + 32768 ) >> 16;
+}
+
+/* How much cheaper mb_skip_flag makes B_SKIP than any other type, as RD cost. */
+static int nlme_bskip_flag_credit( x264_t *h, x264_mb_analysis_t *a, int i_bskip_cost )
+{
+    if( !h->param.analyse.b_nlme || !h->param.b_cabac || h->mb.i_psy_rd )
         return 0;
-    return X264_MIN( i_bskip_cost, (NLME_BSKIP_RUN_BITS * a->i_lambda2 + 128) >> 8 );
+    int credit = nlme_skip_flag_cost( h, a->i_lambda2, 0 ) - nlme_skip_flag_cost( h, a->i_lambda2, 1 );
+    return X264_MIN( credit, i_bskip_cost );
 }
 
 typedef struct
@@ -377,4 +389,304 @@ static int nlme_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_cost )
         CP32( h->mb.mvr[0][0][h->mb.i_mb_xy], n.mv[best] );
     }
     return 1;
+}
+
+/*****************************************************************************
+ * B-frames: arbitration between the 16x16 options by what they do to the spatial direct
+ * prediction of the macroblocks that follow.
+ *****************************************************************************/
+/* What the current macroblock hands to its dependents: refs and mvs of both lists at its
+ * top-right 4x4 block (seen by the right neighbour) and bottom-left one (seen by the two below). */
+typedef struct
+{
+    int8_t ref[2][2];       /* [position][list] */
+    int16_t mv[2][2][2];
+} nlme_bstate_t;
+
+static int nlme_b_lookahead_mv( x264_t *h, int list, int mb_xy, int16_t mv[2] )
+{
+    if( !h->frames.b_have_lowres || !h->i_ref[list] )
+        return 0;
+    int idx = list ? h->fref[1][0]->i_frame - h->fenc->i_frame - 1
+                   : h->fenc->i_frame - h->fref[0][0]->i_frame - 1;
+    if( idx < 0 || idx > h->param.i_bframe || h->fenc->lowres_mvs[list][idx][0][0] == 0x7fff )
+        return 0;
+    mv[0] = h->fenc->lowres_mvs[list][idx][mb_xy][0]*2;
+    mv[1] = h->fenc->lowres_mvs[list][idx][mb_xy][1]*2;
+    return 1;
+}
+
+static int nlme_b_neighbour( x264_t *h, int bx, int by, int list, const nlme_bstate_t *cur, int16_t mv[2] )
+{
+    M32( mv ) = 0;
+    if( bx < 0 || by < 0 || bx >= 4*h->mb.i_mb_width || by >= 4*h->mb.i_mb_height )
+        return -2;
+    int mb_xy = (bx>>2) + (by>>2)*h->mb.i_mb_stride;
+    if( mb_xy == h->mb.i_mb_xy )
+    {
+        int pos = (by&3) == 3;
+        if( cur->ref[pos][list] < 0 )
+            return -1;
+        CP32( mv, cur->mv[pos][list] );
+        return cur->ref[pos][list];
+    }
+    if( mb_xy < h->mb.i_mb_xy )
+    {
+        if( h->mb.slice_table[mb_xy] != h->sh.i_first_mb )
+            return -2;
+        int ref = h->mb.ref[list][(bx>>1) + (by>>1)*h->mb.i_b8_stride];
+        if( IS_INTRA( h->mb.type[mb_xy] ) || ref < 0 )
+            return -1;
+        CP32( mv, h->mb.mv[list][bx + by*h->mb.i_b4_stride] );
+        return ref;
+    }
+    return nlme_b_lookahead_mv( h, list, mb_xy, mv ) ? 0 : -1;
+}
+
+/* Luma ssd of macroblock (mb_x,mb_y) predicted with the given refs/mvs per 8x8 block.
+ * Returns -1 if a vector is unusable. */
+static int nlme_b_pred_ssd( x264_t *h, int mb_x, int mb_y, int8_t ref[2], int16_t mv[4][2][2] )
+{
+    ALIGNED_ARRAY_32( pixel, pix,[2],[8*16] );
+    int ssd = 0;
+    for( int l = 0; l < 2; l++ )
+    {
+        if( ref[l] < 0 )
+            continue;
+        if( ref[l] >= h->mb.pic.i_fref[l] )
+            return -1;
+        for( int i8 = 0; i8 < 4; i8++ )
+        {
+            int16_t *m = mv[i8][l];
+            if( m[0] < -4*(16*mb_x + 24) || m[0] > 4*(16*(h->mb.i_mb_width-1-mb_x) + 24) ||
+                m[1] < -4*(16*mb_y + 24) || m[1] > 4*(16*(h->mb.i_mb_height-1-mb_y) + 24) ||
+                m[1] + 64*(mb_y - h->mb.i_mb_y) > h->mb.mv_max_spel[1] )
+                return -1;
+        }
+    }
+    for( int i8 = 0; i8 < 4; i8++ )
+    {
+        int x = 16*mb_x + 8*(i8&1), y = 16*mb_y + 8*(i8>>1);
+        int n = 0;
+        for( int l = 0; l < 2; l++ )
+        {
+            if( ref[l] < 0 )
+                continue;
+            x264_frame_t *r = h->fref[l][ref[l]];
+            intptr_t stride = r->i_stride[0];
+            intptr_t offset = x + y*stride;
+            pixel *src[4] = { r->filtered[0][0]+offset, r->filtered[0][1]+offset,
+                              r->filtered[0][2]+offset, r->filtered[0][3]+offset };
+            h->mc.mc_luma( pix[n], 16, src, stride, mv[i8][l][0], mv[i8][l][1], 8, 8, x264_weight_none );
+            n++;
+        }
+        if( n == 2 )
+            h->mc.avg[PIXEL_8x8]( pix[0], 16, pix[0], 16, pix[1], 16, h->mb.bipred_weight[ref[0]][ref[1]] );
+        pixel *fenc = h->fenc->plane[0] + x + y*h->fenc->i_stride[0];
+        ssd += h->pixf.ssd[PIXEL_8x8]( fenc, h->fenc->i_stride[0], pix[0], 16 );
+    }
+    return ssd;
+}
+
+/* Luma ssd of dependent (mb_x,mb_y) under the spatial direct prediction it gets when the
+ * current macroblock is in state cur.  Mirrors mb_predict_mv_direct16x16_spatial. */
+static void nlme_b_direct_pred( x264_t *h, int mb_x, int mb_y, const nlme_bstate_t *cur, int8_t ref[2], int16_t mv[4][2][2] )
+{
+    int bx = 4*mb_x, by = 4*mb_y;
+    ALIGNED_ARRAY_8( int16_t, dmv,[2],[2] );
+    for( int l = 0; l < 2; l++ )
+    {
+        ALIGNED_4( int16_t mv_a[2] );
+        ALIGNED_4( int16_t mv_b[2] );
+        ALIGNED_4( int16_t mv_c[2] );
+        int ref_a = nlme_b_neighbour( h, bx-1, by,   l, cur, mv_a );
+        int ref_b = nlme_b_neighbour( h, bx,   by-1, l, cur, mv_b );
+        int ref_c = mb_x+1 < h->mb.i_mb_width ? nlme_b_neighbour( h, bx+4, by-1, l, cur, mv_c ) : -2;
+        if( ref_c == -2 )
+            ref_c = nlme_b_neighbour( h, bx-1, by-1, l, cur, mv_c );
+        int i_ref = (int)X264_MIN3( (unsigned)ref_a, (unsigned)ref_b, (unsigned)ref_c );
+        if( i_ref < 0 )
+        {
+            i_ref = -1;
+            M32( dmv[l] ) = 0;
+        }
+        else
+        {
+            int count = (ref_a == i_ref) + (ref_b == i_ref) + (ref_c == i_ref);
+            if( count > 1 )
+                x264_median_mv( dmv[l], mv_a, mv_b, mv_c );
+            else
+                CP32( dmv[l], ref_a == i_ref ? mv_a : ref_b == i_ref ? mv_b : mv_c );
+        }
+        ref[l] = i_ref;
+    }
+    if( ref[0] < 0 && ref[1] < 0 )
+        ref[0] = ref[1] = 0;
+    for( int i8 = 0; i8 < 4; i8++ )
+    {
+        CP32( mv[i8][0], dmv[0] );
+        CP32( mv[i8][1], dmv[1] );
+    }
+
+    /* col_zero_flag */
+    x264_frame_t *col = h->fref[1][0];
+    int mb_xy = mb_x + mb_y*h->mb.i_mb_stride;
+    if( M64( dmv ) && !IS_INTRA( col->mb_type[mb_xy] ) && !(ref[0] && ref[1]) )
+    {
+        int partition = col->mb_partition[mb_xy];
+        int max_i8 = (D_16x16 - partition) + 1;
+        int step = (partition == D_16x8) + 1;
+        int width = 2 >> ((D_16x16 - partition)&1);
+        int height = 2 >> ((D_16x16 - partition)>>1);
+        int8_t *l1ref0 = &col->ref[0][2*mb_x + 2*mb_y*h->mb.i_b8_stride];
+        int8_t *l1ref1 = &col->ref[1][2*mb_x + 2*mb_y*h->mb.i_b8_stride];
+        int16_t (*l1mv[2])[2] = { &col->mv[0][bx + by*h->mb.i_b4_stride], &col->mv[1][bx + by*h->mb.i_b4_stride] };
+        for( int i8 = 0; i8 < max_i8; i8 += step )
+        {
+            int x8 = i8&1, y8 = i8>>1;
+            int o8 = x8 + y8*h->mb.i_b8_stride;
+            int o4 = 3*x8 + 3*y8*h->mb.i_b4_stride;
+            int idx;
+            if( l1ref0[o8] == 0 )
+                idx = 0;
+            else if( l1ref0[o8] < 0 && l1ref1[o8] == 0 )
+                idx = 1;
+            else
+                continue;
+            if( abs( l1mv[idx][o4][0] ) <= 1 && abs( l1mv[idx][o4][1] ) <= 1 )
+                for( int yy = y8; yy < y8+height; yy++ )
+                    for( int xx = x8; xx < x8+width; xx++ )
+                    {
+                        if( ref[0] == 0 ) M32( mv[xx+2*yy][0] ) = 0;
+                        if( ref[1] == 0 ) M32( mv[xx+2*yy][1] ) = 0;
+                    }
+        }
+    }
+}
+
+static int nlme_b_direct_ssd( x264_t *h, int mb_x, int mb_y, const nlme_bstate_t *cur )
+{
+    int8_t ref[2];
+    ALIGNED_ARRAY_8( int16_t, mv,[4],[2][2] );
+    nlme_b_direct_pred( h, mb_x, mb_y, cur, ref, mv );
+    return nlme_b_pred_ssd( h, mb_x, mb_y, ref, mv );
+}
+
+typedef struct
+{
+    int n;
+    int mb_x[3], mb_y[3];
+    int alt[3];             /* cost of the dependent coding its own motion instead */
+} nlme_bdeps_t;
+
+static void nlme_b_init( x264_t *h, x264_mb_analysis_t *a, nlme_bdeps_t *d )
+{
+    static const int8_t dependents[3][2] = { {1,0}, {-1,1}, {0,1} };
+    int cap = (NLME_SSD_CAP_BITS * x264_lambda2_tab[h->mb.i_qp] + 128) >> 8;
+    d->n = 0;
+    for( int i = 0; i < 3; i++ )
+    {
+        int mb_x = h->mb.i_mb_x + dependents[i][0];
+        int mb_y = h->mb.i_mb_y + dependents[i][1];
+        int mb_xy = mb_x + mb_y*h->mb.i_mb_stride;
+        if( mb_x < 0 || mb_x >= h->mb.i_mb_width || mb_y >= h->mb.i_mb_height || mb_xy > h->sh.i_last_mb )
+            continue;
+        /* its own motion: the lookahead's vectors, bi-predicted where both exist */
+        int8_t ref[2];
+        ALIGNED_ARRAY_8( int16_t, mv,[4],[2][2] );
+        for( int l = 0; l < 2; l++ )
+        {
+            ref[l] = nlme_b_lookahead_mv( h, l, mb_xy, mv[0][l] ) ? 0 : -1;
+            for( int i8 = 1; i8 < 4; i8++ )
+                CP32( mv[i8][l], mv[0][l] );
+        }
+        int ssd = ref[0] < 0 && ref[1] < 0 ? -1 : nlme_b_pred_ssd( h, mb_x, mb_y, ref, mv );
+        d->alt[d->n] = X264_MIN( ssd < 0 ? cap : ssd, cap ) + ((NLME_B_CODED_BITS * a->i_lambda2 + 128) >> 8);
+        d->mb_x[d->n] = mb_x;
+        d->mb_y[d->n] = mb_y;
+        d->n++;
+    }
+}
+
+static int nlme_b_future_cost( x264_t *h, nlme_bdeps_t *d, const nlme_bstate_t *cur )
+{
+    int cost = 0;
+    for( int i = 0; i < d->n; i++ )
+    {
+        int ssd = nlme_b_direct_ssd( h, d->mb_x[i], d->mb_y[i], cur );
+        cost += ssd < 0 ? d->alt[i] : X264_MIN( ssd, d->alt[i] );
+    }
+    return cost;
+}
+
+static void nlme_b_state( nlme_bstate_t *s, int ref0, const int16_t *mv0, int ref1, const int16_t *mv1 )
+{
+    for( int pos = 0; pos < 2; pos++ )
+    {
+        s->ref[pos][0] = ref0;
+        s->ref[pos][1] = ref1;
+        M32( s->mv[pos][0] ) = ref0 >= 0 ? M32( mv0 ) : 0;
+        M32( s->mv[pos][1] ) = ref1 >= 0 ? M32( mv1 ) : 0;
+    }
+}
+
+/* Among the 16x16 options whose RD cost is known, pick by RD cost plus the dependents' cost.
+ * Only acts when the RD winner is itself one of those options. */
+static void nlme_b_arbitrate( x264_t *h, x264_mb_analysis_t *a, int *p_type, int *p_cost, int i_bskip_cost )
+{
+    if( !h->sh.b_direct_spatial_mv_pred || !a->b_direct_available )
+        return;
+    static const uint8_t type[5] = { B_SKIP, B_DIRECT, B_L0_L0, B_L1_L1, B_BI_BI };
+    int cost[5] = { i_bskip_cost, a->i_rd16x16direct, a->l0.i_rd16x16, a->l1.i_rd16x16, a->i_rd16x16bi };
+    nlme_bstate_t state[5];
+    /* skip and direct hand on the direct vectors, which can differ per 8x8 block */
+    for( int l = 0; l < 2; l++ )
+    {
+        state[0].ref[0][l] = h->mb.cache.direct_ref[l][1];
+        state[0].ref[1][l] = h->mb.cache.direct_ref[l][2];
+        CP32( state[0].mv[0][l], h->mb.cache.direct_mv[l][1] );
+        CP32( state[0].mv[1][l], h->mb.cache.direct_mv[l][2] );
+    }
+    nlme_b_state( &state[2], a->l0.me16x16.i_ref, a->l0.me16x16.mv, -1, NULL );
+    nlme_b_state( &state[3], -1, NULL, a->l1.me16x16.i_ref, a->l1.me16x16.mv );
+    nlme_b_state( &state[4], a->l0.bi16x16.i_ref, a->l0.bi16x16.mv, a->l1.bi16x16.i_ref, a->l1.bi16x16.mv );
+
+    /* nothing to arbitrate unless another option is within reach of the winner */
+    int reach = *p_cost + ((NLME_B_REACH_BITS * a->i_lambda2 + 128) >> 8);
+    int n_reach = 0;
+    for( int i = 0; i < 5; i++ )
+        n_reach += cost[i] <= reach;
+    if( n_reach < 2 )
+        return;
+
+    nlme_bdeps_t d;
+    nlme_b_init( h, a, &d );
+    if( !d.n )
+        return;
+    int64_t best = INT64_MAX;
+    int best_i = -1, f_direct = -1;
+    for( int i = 0; i < 5; i++ )
+    {
+        if( cost[i] > reach )
+            continue;
+        int f;
+        if( i <= 1 )
+        {
+            if( f_direct < 0 )
+                f_direct = nlme_b_future_cost( h, &d, &state[0] );
+            f = f_direct;
+        }
+        else
+            f = nlme_b_future_cost( h, &d, &state[i] );
+        if( (int64_t)cost[i] + f < best )
+        {
+            best = (int64_t)cost[i] + f;
+            best_i = i;
+        }
+    }
+    if( best_i >= 0 )
+    {
+        *p_type = type[best_i];
+        *p_cost = cost[best_i];
+    }
 }
