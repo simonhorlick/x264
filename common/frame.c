@@ -316,6 +316,7 @@ void x264_frame_delete( x264_frame_t *frame )
     if( !frame->b_duplicate )
     {
         x264_free( frame->base );
+        x264_free( frame->trace_mb );
 
         if( frame->param && frame->param->param_free )
         {

@@ -160,6 +160,7 @@ static const char * const opts_nosuggest[] =
 static const char * const opts_filename[] =
 {
     "--cqmfile",
+    "--dump-trace",
     "--dump-yuv",
     "--index",
     "--opencl-clbin",

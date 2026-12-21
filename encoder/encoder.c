@@ -32,6 +32,7 @@
 #include "ratecontrol.h"
 #include "macroblock.h"
 #include "me.h"
+#include "trace.h"
 #if HAVE_INTEL_DISPATCHER
 #include "extras/intel_dispatcher.h"
 #endif
@@ -1521,6 +1522,8 @@ x264_t *x264_encoder_open( x264_param_t *param, void *api )
         CHECKED_PARAM_STRDUP( h->param.psz_cqm_file, &h->param, h->param.psz_cqm_file );
     if( h->param.psz_dump_yuv )
         CHECKED_PARAM_STRDUP( h->param.psz_dump_yuv, &h->param, h->param.psz_dump_yuv );
+    if( h->param.psz_dump_trace )
+        CHECKED_PARAM_STRDUP( h->param.psz_dump_trace, &h->param, h->param.psz_dump_trace );
     if( h->param.rc.psz_stat_out )
         CHECKED_PARAM_STRDUP( h->param.rc.psz_stat_out, &h->param, h->param.rc.psz_stat_out );
     if( h->param.rc.psz_stat_in )
@@ -1814,6 +1817,9 @@ x264_t *x264_encoder_open( x264_param_t *param, void *api )
         x264_log( h, X264_LOG_DEBUG, "HRD bitrate: %i bits/sec\n", h->sps->vui.hrd.i_bit_rate_unscaled );
         x264_log( h, X264_LOG_DEBUG, "CPB size: %i bits\n", h->sps->vui.hrd.i_cpb_size_unscaled );
     }
+
+    if( h->param.psz_dump_trace && x264_trace_open( h ) )
+        goto fail;
 
     if( h->param.psz_dump_yuv )
     {
@@ -2971,6 +2977,9 @@ cont:
         /* save cache */
         x264_macroblock_cache_save( h );
 
+        if( h->param.psz_dump_trace )
+            x264_trace_mb( h, mb_size );
+
         if( x264_ratecontrol_mb( h, mb_size ) < 0 )
         {
             bitstream_restore( h, &bs_bak[BS_BAK_ROW_VBV], &i_skip, 1 );
@@ -3561,6 +3570,9 @@ int     x264_encoder_encode( x264_t *h,
 
     h->fdec->mb_info = h->fenc->mb_info;
     h->fdec->mb_info_free = h->fenc->mb_info_free;
+
+    if( h->param.psz_dump_trace && x264_trace_frame_start( h ) )
+        return -1;
     h->fenc->mb_info = NULL;
     h->fenc->mb_info_free = NULL;
 
@@ -3855,6 +3867,8 @@ int     x264_encoder_encode( x264_t *h,
     /* Init the rate control */
     /* FIXME: Include slice header bit cost. */
     x264_ratecontrol_start( h, h->fenc->i_qpplus1, overhead*8 );
+    if( h->param.psz_dump_trace )
+        x264_trace_lookahead( h );
     i_global_qp = x264_ratecontrol_qp( h );
 
     pic_out->i_qpplus1 =
@@ -4127,6 +4141,9 @@ static int encoder_frame_end( x264_t *h, x264_t *thread_current,
         snprintf( psz_message + msg_len, 80 - msg_len, " SSIM Y:%.5f", pic_out->prop.f_ssim );
     }
     psz_message[79] = '\0';
+
+    if( h->param.psz_dump_trace )
+        x264_trace_frame_end( h, frame_size );
 
     x264_log( h, X264_LOG_DEBUG,
               "frame=%4d QP=%.2f NAL=%d Slice:%c Poc:%-3d I:%-4d P:%-4d SKIP:%-4d size=%d bytes%s\n",

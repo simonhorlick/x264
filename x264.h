@@ -45,7 +45,7 @@ extern "C" {
 
 #include "x264_config.h"
 
-#define X264_BUILD 165
+#define X264_BUILD 166
 
 #ifdef _WIN32
 #   define X264_DLL_IMPORT __declspec(dllimport)
@@ -401,6 +401,7 @@ typedef struct x264_param_t
     int         i_log_level;
     int         b_full_recon;   /* fully reconstruct frames, even when not necessary for encoding.  Implied by psz_dump_yuv */
     char        *psz_dump_yuv;  /* filename (in UTF-8) for reconstructed frames */
+    char        *psz_dump_trace; /* filename (in UTF-8) for the encoder decision trace */
 
     /* Encoder analyser parameters */
     struct

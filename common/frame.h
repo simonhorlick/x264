@@ -38,6 +38,7 @@ typedef struct x264_frame
 {
     /* */
     uint8_t *base;       /* Base pointer for all malloced data in this frame. */
+    void    *trace_mb;   /* x264_trace_mb_t per macroblock, with --dump-trace */
     int     i_poc;
     int     i_delta_poc[2];
     int     i_type;
