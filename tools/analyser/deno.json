@@ -1,7 +1,9 @@
 {
   "tasks": {
     "analyse": "deno run --allow-read --allow-write src/cli.ts",
+    "diff": "deno run --allow-read src/cli_diff.ts",
     "test": "deno run --allow-read --allow-write --allow-run --allow-env test/run.ts"
   },
+  "compilerOptions": { "lib": ["esnext", "dom", "dom.iterable", "deno.ns"] },
   "fmt": { "lineWidth": 120 }
 }

@@ -1,6 +1,6 @@
 import { CLASS_NAMES, K_NAMES } from "./pic.ts";
 import { Stream } from "./stream.ts";
-import { GROUPS, summarise } from "./summary.ts";
+import { GROUPS, mbBits, summarise } from "./summary.ts";
 import { Trace } from "./trace.ts";
 
 const USAGE = `usage: analyse <stream.264> [options]
@@ -45,12 +45,12 @@ if (mbSpec) {
   const mb = +m[3] * sps.mbW + +m[2];
   const dec = stream.decode(id, { detail: new Set([mb]) });
   const pic = dec.pic;
-  console.log(`frame ${m[1]} (coded ${id}, ${dec.info.type}) macroblock ${mb}: ${CLASS_NAMES[pic.cls[mb]]}, QP ${pic.qp[mb]}, ${pic.mbBits(mb).toFixed(3)} bits`);
-  console.log("element".padEnd(46) + "value".padStart(10) + "bins".padStart(6) + "bits".padStart(10));
+  console.log(`frame ${m[1]} (coded ${id}, ${dec.info.type}) macroblock ${mb}: ${CLASS_NAMES[pic.cls[mb]]}, QP ${pic.qp[mb]}, ${mbBits(pic, mb).toFixed(3)} bits`);
+  console.log("element".padEnd(46) + "block".padEnd(14) + "value".padStart(10) + "bins".padStart(6) + "bits".padStart(10));
   for (const e of pic.detail?.get(mb) ?? []) {
     const name = e.elem >= 0 ? `${K_NAMES[e.kind]}: ${e.name}` : e.name;
     const value = e.name.startsWith("mvd") ? `${e.value >> 16},${(e.value << 16) >> 16}` : String(e.value);
-    console.log(name.padEnd(46) + value.padStart(10) + String(e.bins).padStart(6) + e.bits.toFixed(3).padStart(10));
+    console.log(name.padEnd(46) + e.at.padEnd(14) + value.padStart(10) + String(e.bins).padStart(6) + e.bits.toFixed(3).padStart(10));
   }
   const tf = trace?.frames[id], look = tf && trace!.lookMb(tf, mb);
   if (tf && look) {
@@ -93,7 +93,7 @@ for (const info of stream.pics) {
       if (mismatched <= 3) for (const d of diffs.slice(0, 8)) note += `\n      ${d}`;
     } else if (tf) {
       for (let mb = 0; mb < dec.pic.n; mb++) {
-        const e = trace.mbBits(tf, mb) - dec.pic.mbBits(mb);
+        const e = trace.mbBits(tf, mb) - mbBits(dec.pic, mb);
         bitErrSum += e, bitErrAbs += Math.abs(e), bitErrN++;
       }
     }

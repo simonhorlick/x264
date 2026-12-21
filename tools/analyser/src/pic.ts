@@ -34,6 +34,8 @@ export interface SyntaxElement {
   /** Residual element kind (an E_ column), or -1. */
   elem: number;
   name: string;
+  /** Block it belongs to, empty for the whole macroblock. */
+  at: string;
   value: number;
   bins: number;
   bits: number;
@@ -106,11 +108,5 @@ export class Pic {
     this.nz = new Uint16Array(n);
     this.ledger = new Float32Array(n * K.N);
     this.model = new Float32Array(n);
-  }
-
-  mbBits(mb: number): number {
-    let s = 0;
-    for (let k = 0, b = mb * K.N; k < K_TOTAL_END; k++) s += this.ledger[b + k];
-    return s;
   }
 }

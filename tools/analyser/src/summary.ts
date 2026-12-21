@@ -1,4 +1,4 @@
-import { K, Pic } from "./pic.ts";
+import { K, K_TOTAL_END, Pic } from "./pic.ts";
 import { Decoded } from "./stream.ts";
 
 /** Top-level cost groups, as charted. */
@@ -32,9 +32,16 @@ export interface FrameSummary {
   closed: boolean;
 }
 
+/** Bits of a macroblock. Works on a picture that lost its methods to structured cloning. */
+export function mbBits(pic: Pic, mb: number): number {
+  let s = 0;
+  for (let k = 0, b = mb * K.N; k < K_TOTAL_END; k++) s += pic.ledger[b + k];
+  return s;
+}
+
 export function groupBits(pic: Pic, mb: number): number[] {
   const out = [0, 0, 0, 0, 0, 0];
-  for (let k = 0, b = mb * K.N; k < 18; k++) out[GROUP_OF[k]] += pic.ledger[b + k];
+  for (let k = 0, b = mb * K.N; k < K_TOTAL_END; k++) out[GROUP_OF[k]] += pic.ledger[b + k];
   return out;
 }
 
@@ -51,7 +58,7 @@ export function summarise(dec: Decoded): FrameSummary {
     else inter++;
   }
   const g = [0, 0, 0, 0, 0, 0];
-  for (let k = 0; k < 18; k++) g[GROUP_OF[k]] += columns[k];
+  for (let k = 0; k < K_TOTAL_END; k++) g[GROUP_OF[k]] += columns[k];
   // Rescale the single-precision column sums to the exact double-precision total.
   const sum = g.reduce((a, b) => a + b, 0), scale = sum ? dec.mbBits / sum : 1;
   const overhead = Object.values(dec.overhead).reduce((a, b) => a + b, 0);

@@ -120,6 +120,8 @@ export class SliceData {
   private last = 0;
   private lastBins = 0;
   private rec: SyntaxElement[] | null = null;
+  /** Block the next recorded elements belong to, in words. */
+  private at = "";
 
   /** Neighbour fetch results. */
   private nRef = 0;
@@ -170,7 +172,7 @@ export class SliceData {
   private record(kind: number, elem: number, name: string, value: number, bits: number) {
     const bins = this.c ? this.c.bins - this.lastBins : 0;
     if (this.c) this.lastBins = this.c.bins;
-    this.rec!.push({ kind, elem, name, value, bins, bits });
+    this.rec!.push({ kind, elem, name, at: this.at, value, bins, bits });
   }
 
   // ---- slice loop ----------------------------------------------------------
@@ -224,7 +226,7 @@ export class SliceData {
           for (let i = 0; i < run; i++, mb++, count++) {
             this.begin(mb);
             pic.ledger[this.lb + K.SKIP] += share;
-            if (this.rec) this.rec.push({ kind: K.SKIP, elem: -1, name: "mb_skip_run share", value: run, bins: 0, bits: share });
+            if (this.rec) this.rec.push({ kind: K.SKIP, elem: -1, name: "mb_skip_run share", at: "", value: run, bins: 0, bits: share });
             this.skipMb();
             this.finish();
           }
@@ -233,7 +235,7 @@ export class SliceData {
           if (mb >= total) throw new Error("slice runs past the end of the picture");
           this.begin(mb);
           pic.ledger[this.lb + K.SKIP] += share;
-          if (this.rec) this.rec.push({ kind: K.SKIP, elem: -1, name: "mb_skip_run share", value: run, bins: 0, bits: share });
+          if (this.rec) this.rec.push({ kind: K.SKIP, elem: -1, name: "mb_skip_run share", at: "", value: run, bins: 0, bits: share });
         } else {
           if (mb >= total) throw new Error("slice runs past the end of the picture");
           this.begin(mb);
@@ -276,7 +278,13 @@ export class SliceData {
     this.curCbf = 0;
     const d = this.ctx.detail;
     this.rec = d && (d === "all" || d.has(mb)) ? [] : null;
+    this.at = "";
     if (this.c) this.lastBins = this.c.bins;
+  }
+
+  /** Name a block for the record, from its position and size in 4x4 blocks. */
+  private place(x: number, y: number, w: number, h: number) {
+    if (this.rec) this.at = `${w * 4}x${h * 4} @${x * 4},${y * 4}`;
   }
 
   private finish() {
@@ -372,6 +380,7 @@ export class SliceData {
       this.charge(K.INTRA_CHROMA, "intra_chroma_pred_mode", cm);
     } else this.interPred(t);
 
+    this.at = "";
     if (!i16) {
       cbp = this.readCbp(it >= 0);
       this.charge(K.CBP, "coded_block_pattern", cbp);
@@ -397,6 +406,7 @@ export class SliceData {
       this.qp = (this.qp + dqp + 52) % 52;
       pic.qp[mb] = this.qp;
       this.residual(i16, cbp, t8);
+      this.at = "";
     } else {
       this.lastDqp = 0;
       pic.qp[mb] = this.qp;
@@ -495,6 +505,7 @@ export class SliceData {
       }
       pic.ipred[base + ras] = mode;
       if (t8) pic.ipred[base + ras + 1] = pic.ipred[base + ras + 4] = pic.ipred[base + ras + 5] = mode;
+      this.place(x, y, t8 ? 2 : 1, t8 ? 2 : 1);
       this.charge(K.INTRA_MODE, t8 ? "intra8x8_pred_mode" : "intra4x4_pred_mode", mode);
     }
   }
@@ -570,6 +581,7 @@ export class SliceData {
         if (!((i ? p1 : p0) & (1 << l))) continue;
         const x = shape === D_8x16 ? i * 2 : 0, y = shape === D_16x8 ? i * 2 : 0;
         const ref = nr[l] > 1 ? this.readRef(l, x, y) : 0;
+        this.place(x, y, w, h);
         if (nr[l] > 1) this.charge(K.REF_IDX, l ? "ref_idx_l1" : "ref_idx_l0", ref);
         this.fillRef(l, x, y, w, h, ref);
       }
@@ -602,6 +614,7 @@ export class SliceData {
         pic.sub[mb * 4 + i] = B_SUB[s];
         if (s === 0) directMask |= 1 << i;
       }
+      this.place((i & 1) * 2, i & 2, 2, 2);
       this.charge(K.SUB_MB_TYPE, "sub_mb_type", s);
     }
     // Mark direct blocks before reference indices are read: their contexts exclude them.
@@ -613,6 +626,7 @@ export class SliceData {
         const x = (i & 1) * 2, y = i & 2;
         const coded = nr[l] > 1 && !ref0;
         const ref = coded ? this.readRef(l, x, y) : 0;
+        this.place(x, y, 2, 2);
         if (coded) this.charge(K.REF_IDX, l ? "ref_idx_l1" : "ref_idx_l0", ref);
         this.fillRef(l, x, y, 2, 2, ref);
       }
@@ -694,6 +708,7 @@ export class SliceData {
       dx = r.se();
       dy = r.se();
     }
+    this.place(x, y, w, h);
     this.charge(K.MVD, list ? "mvd_l1" : "mvd_l0", dx * 65536 + (dy & 0xffff));
     this.fillMv(list, x, y, w, h, this.pmx + dx, this.pmy + dy, dx, dy);
   }
@@ -884,6 +899,7 @@ export class SliceData {
     const co = pic.coef ? mb * COEF_PER_MB : -1;
     const nz = mb * 24;
     if (i16) {
+      this.at = "Y DC";
       const n = c ? this.resCabac(0, this.cbfNb(this.A, 24) + 2 * this.cbfNb(this.B, 24), 16, co < 0 ? -1 : co + COEF_LUMA_DC, 0)
         : this.resCavlc(0, this.lumaNc(0, 0), 16, co < 0 ? -1 : co + COEF_LUMA_DC, 0);
       if (n) this.curCbf |= 1 << 24;
@@ -892,6 +908,7 @@ export class SliceData {
       if (!((cbp >> b8) & 1)) continue;
       const x8 = (b8 & 1) * 2, y8 = b8 & 2;
       if (t8 && c) {
+        this.place(x8, y8, 2, 2);
         const n = this.resCabac(5, -1, 64, co < 0 ? -1 : co + b8 * 64, 0);
         const bits = 0x33 << (y8 * 4 + x8);
         this.curCbf |= bits;
@@ -903,6 +920,7 @@ export class SliceData {
         const x = x8 + (s & 1), y = y8 + (s >> 1), ras = y * 4 + x;
         const cat = i16 ? 1 : t8 ? 5 : 2;
         let n: number;
+        this.place(x, y, 1, 1);
         if (c) n = this.resCabac(cat, this.cbfLuma(x, y), i16 ? 15 : 16, co < 0 ? -1 : co + (b8 * 4 + s) * 16, i16 ? 1 : 0);
         else n = this.resCavlc(cat, this.lumaNc(x, y), i16 ? 15 : 16, co < 0 ? -1 : co + (b8 * 4 + s) * 16, i16 ? 1 : 0);
         pic.nnz[nz + ras] = n;
@@ -915,6 +933,7 @@ export class SliceData {
     const cc = cbp >> 4;
     if (!cc) return;
     for (let p = 0; p < 2; p++) {
+      this.at = p ? "Cr DC" : "Cb DC";
       const n = c ? this.resCabac(3, this.cbfNb(this.A, 25 + p) + 2 * this.cbfNb(this.B, 25 + p), 4, co < 0 ? -1 : co + COEF_CHROMA_DC + p * 4, 0)
         : this.resCavlc(3, -1, 4, co < 0 ? -1 : co + COEF_CHROMA_DC + p * 4, 0);
       if (n) this.curCbf |= 1 << (25 + p);
@@ -925,6 +944,7 @@ export class SliceData {
         const x = s & 1, y = s >> 1, bit = 16 + p * 4 + s;
         const dst = co < 0 ? -1 : co + COEF_CHROMA_AC + (p * 4 + s) * 16;
         let n: number;
+        if (this.rec) this.at = `${p ? "Cr" : "Cb"} 4x4 @${x * 4},${y * 4}`;
         if (c) {
           const a = x ? (this.curCbf >> (bit - 1)) & 1 : this.cbfNb(this.A, bit + 1);
           const b = y ? (this.curCbf >> (bit - 2)) & 1 : this.cbfNb(this.B, bit + 2);
@@ -990,8 +1010,8 @@ export class SliceData {
     pic.ledger[lb + K.E_LAST] += lastCost;
     this.last = c.cost;
     if (this.rec) {
-      this.rec.push({ kind: catK, elem: K.E_SIG, name: "significant_coeff_flag", value: n, bins: sigBins, bits: sigCost });
-      this.rec.push({ kind: catK, elem: K.E_LAST, name: "last_significant_coeff_flag", value: idx[n - 1], bins: c.bins - this.lastBins - sigBins, bits: lastCost });
+      this.rec.push({ kind: catK, elem: K.E_SIG, name: "significant_coeff_flag", at: this.at, value: n, bins: sigBins, bits: sigCost });
+      this.rec.push({ kind: catK, elem: K.E_LAST, name: "last_significant_coeff_flag", at: this.at, value: idx[n - 1], bins: c.bins - this.lastBins - sigBins, bits: lastCost });
       this.lastBins = c.bins;
     }
     const absBase = ABS_LEVEL_OFFSET[cat], gtMax = cat === 3 ? 3 : 4;
@@ -1025,8 +1045,8 @@ export class SliceData {
     pic.ledger[lb + K.E_SIGN] += n;
     this.last = c.cost;
     if (this.rec) {
-      this.rec.push({ kind: catK, elem: K.E_LEVEL, name: "coeff_abs_level_minus1", value: n, bins: levelBins, bits: levelCost });
-      this.rec.push({ kind: catK, elem: K.E_SIGN, name: "coeff_sign_flag", value: n, bins: n, bits: n });
+      this.rec.push({ kind: catK, elem: K.E_LEVEL, name: "coeff_abs_level_minus1", at: this.at, value: n, bins: levelBins, bits: levelCost });
+      this.rec.push({ kind: catK, elem: K.E_SIGN, name: "coeff_sign_flag", at: this.at, value: n, bins: n, bits: n });
       this.lastBins = c.bins;
     }
     return n;
