@@ -91,6 +91,8 @@ export interface SliceContext {
   col: Pic | null;
   /** Macroblocks to record syntax elements for; null for none, "all" for every one. */
   detail: Set<number> | "all" | null;
+  /** Keep coefficients, which reconstruction needs. */
+  coefs: boolean;
 }
 
 /** Parses the slice data of one slice into `ctx.pic`. */
@@ -138,7 +140,7 @@ export class SliceData {
     this.st = ctx.hdr.type;
     this.qp = ctx.hdr.qp;
     this.c = ctx.pps.cabac ? new Cabac() : null;
-    if (ctx.pic.coef === null && ctx.detail) ctx.pic.coef = new Int16Array(ctx.pic.n * COEF_PER_MB);
+    if (ctx.pic.coef === null && (ctx.detail || ctx.coefs)) ctx.pic.coef = new Int16Array(ctx.pic.n * COEF_PER_MB);
   }
 
   // ---- accounting ----------------------------------------------------------
@@ -456,6 +458,8 @@ export class SliceData {
     // With CABAC the arithmetic segment ended inside mb_type.
     const p0 = r.pos;
     while (!r.aligned) r.bit();
+    (pic.pcm ??= new Map()).set(mb, r.buf.slice(r.pos >> 3, (r.pos >> 3) + 384));
+    pic.nz[mb] = 0xffff;
     r.pos += 384 * 8;
     if (c) {
       c.cost += CABAC_SEGMENT_OVERHEAD + (r.pos - p0);
@@ -891,6 +895,7 @@ export class SliceData {
         const n = this.resCabac(5, -1, 64, co < 0 ? -1 : co + b8 * 64, 0);
         const bits = 0x33 << (y8 * 4 + x8);
         this.curCbf |= bits;
+        pic.nz[mb] |= bits;
         pic.nnz[nz + y8 * 4 + x8] = pic.nnz[nz + y8 * 4 + x8 + 1] = pic.nnz[nz + y8 * 4 + x8 + 4] = pic.nnz[nz + y8 * 4 + x8 + 5] = n;
         continue;
       }
@@ -901,7 +906,10 @@ export class SliceData {
         if (c) n = this.resCabac(cat, this.cbfLuma(x, y), i16 ? 15 : 16, co < 0 ? -1 : co + (b8 * 4 + s) * 16, i16 ? 1 : 0);
         else n = this.resCavlc(cat, this.lumaNc(x, y), i16 ? 15 : 16, co < 0 ? -1 : co + (b8 * 4 + s) * 16, i16 ? 1 : 0);
         pic.nnz[nz + ras] = n;
-        if (n) this.curCbf |= 1 << ras;
+        if (n) {
+          this.curCbf |= 1 << ras;
+          pic.nz[mb] |= t8 ? 0x33 << (y8 * 4 + x8) : 1 << ras;
+        }
       }
     }
     const cc = cbp >> 4;

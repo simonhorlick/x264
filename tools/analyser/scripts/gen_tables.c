@@ -59,5 +59,10 @@ int main( void )
     vlc( "VLC_TOTAL_ZEROS_2x2_DC", &x264_total_zeros_2x2_dc[0][0], 3*4 );
     vlc( "VLC_RUN_BEFORE", &x264_run_before_init[0][0], 7*16 );
     arr( "Uint16Array", "LAMBDA_TAB", x264_lambda_tab, 52, 2, 0 );
+    /* default scaling matrices, raster order */
+    arr( "Uint8Array", "CQM_JVT_4x4_INTRA", x264_cqm_jvt4i, 16, 1, 0 );
+    arr( "Uint8Array", "CQM_JVT_4x4_INTER", x264_cqm_jvt4p, 16, 1, 0 );
+    arr( "Uint8Array", "CQM_JVT_8x8_INTRA", x264_cqm_jvt8i, 64, 1, 0 );
+    arr( "Uint8Array", "CQM_JVT_8x8_INTER", x264_cqm_jvt8p, 64, 1, 0 );
     return 0;
 }

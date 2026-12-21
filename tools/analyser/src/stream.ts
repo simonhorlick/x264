@@ -69,6 +69,8 @@ interface DpbEntry {
 export interface DecodeOptions {
   /** Macroblocks to record every syntax element for. */
   detail?: Set<number> | "all";
+  /** Keep coefficients, which reconstruction needs. */
+  coefs?: boolean;
 }
 
 export class Stream {
@@ -133,7 +135,7 @@ export class Stream {
         this.sps ??= s;
         pending.push(nal);
       } else if (t === 8) {
-        const p = parsePps(unescape(d, nal));
+        const p = parsePps(unescape(d, nal), (i) => spsMap.get(i));
         ppsMap.set(p.id, p);
         pending.push(nal);
       } else if (t === 6) {
@@ -225,7 +227,7 @@ export class Stream {
       const sd = new SliceData({
         pic, sliceIdx: sliceIdx++, sps: si.sps, pps: si.pps, hdr: h, lists: si.lists,
         pocs: [si.lists[0].map((i) => this.pics[i]?.poc ?? 0), si.lists[1].map((i) => this.pics[i]?.poc ?? 0)],
-        poc: info.poc, col, detail: opts.detail ?? null,
+        poc: info.poc, col, detail: opts.detail ?? null, coefs: !!opts.coefs,
       }, r, end);
       const dataStart = r.pos;
       let res: SliceResult;

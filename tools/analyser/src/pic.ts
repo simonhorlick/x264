@@ -73,6 +73,10 @@ export class Pic {
   readonly mvdS: Int16Array;
   /** Non-zero coefficient counts: 16 luma raster, 4 Cb, 4 Cr. */
   readonly nnz: Uint8Array;
+  /** Bit per luma 4x4 block (raster) whose transform block has coefficients; an 8x8 transform sets all four. */
+  readonly nz: Uint16Array;
+  /** Samples of I_PCM macroblocks: 256 luma, 64 Cb, 64 Cr. */
+  pcm: Map<number, Uint8Array> | null = null;
   readonly ledger: Float32Array;
   /** x264 RDO model cost per macroblock, in bits. CABAC only. */
   readonly model: Float32Array;
@@ -99,6 +103,7 @@ export class Pic {
     this.mvd = new Uint8Array(n * 64);
     this.mvdS = new Int16Array(n * 64);
     this.nnz = new Uint8Array(n * 24);
+    this.nz = new Uint16Array(n);
     this.ledger = new Float32Array(n * K.N);
     this.model = new Float32Array(n);
   }

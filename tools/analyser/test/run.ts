@@ -1,8 +1,11 @@
 // Encodes a matrix of x264 settings with --dump-trace and checks, for every
-// frame, that the bit ledger closes and that the parsed decisions equal the
-// encoder's own record. Also checks that tracing leaves the stream unchanged.
+// frame, that the bit ledger closes, that the parsed decisions equal the
+// encoder's own record, and that the reconstructed samples equal ffmpeg's.
+// Also checks that tracing leaves the stream unchanged.
 //
 //   deno task test [clip.y4m ...]        clips default to $X264_CLIPS/*_cif.y4m
+import { createHash } from "node:crypto";
+import { Reconstructor } from "../src/recon.ts";
 import { Stream } from "../src/stream.ts";
 import { Trace } from "../src/trace.ts";
 import { Unsupported } from "../src/params.ts";
@@ -11,6 +14,7 @@ import { CLASS_NAMES } from "../src/pic.ts";
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const X264 = Deno.env.get("X264") ?? ROOT + "x264";
 const CLIPS = Deno.env.get("X264_CLIPS") ?? Deno.env.get("HOME") + "/x264-clips";
+const FFMPEG = Deno.env.get("FFMPEG") ?? "ffmpeg";
 const FRAMES = Deno.env.get("FRAMES") ?? "24";
 
 const CASES: [string, string][] = [
@@ -60,6 +64,7 @@ const CASES: [string, string][] = [
   ["aud, sps-id, stitchable", "--aud --sps-id 3 --stitchable"],
   ["no deblock", "--no-deblock"],
   ["deblock offsets", "--deblock -2:1"],
+  ["cropped", "--vf crop:2,4,8,6"],
   ["jvt matrices", "--cqm jvt"],
   ["tesa, long vectors", "--me tesa --merange 48 --subme 9"],
   ["no fast pskip, no decimate", "--no-fast-pskip --no-dct-decimate --trellis 0"],
@@ -89,6 +94,15 @@ async function x264(args: string[]) {
   if (!out.success) throw new Error(`x264 ${args.join(" ")}\n${new TextDecoder().decode(out.stderr).trim()}`);
 }
 
+/** MD5 of every frame ffmpeg decodes, in output order. */
+async function ffmpegMd5(file: string): Promise<string[]> {
+  const args = ["-v", "error", "-i", file, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "framemd5", "-"];
+  const out = await new Deno.Command(FFMPEG, { args, stdout: "piped", stderr: "piped" }).output();
+  if (!out.success) throw new Error(`ffmpeg: ${new TextDecoder().decode(out.stderr).trim()}`);
+  const lines = new TextDecoder().decode(out.stdout).split("\n").filter((l) => l && !l.startsWith("#"));
+  return lines.map((l) => l.split(",").pop()!.trim());
+}
+
 function same(a: Uint8Array, b: Uint8Array) {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
@@ -102,7 +116,7 @@ if (!clips.length) {
 }
 const only = Deno.env.get("ONLY");
 const tmp = await Deno.makeTempDir({ prefix: "x264-analyser-" });
-let failures = 0, frames = 0, mbs = 0, runs = 0, unstable = 0, qpN = 0, qpNear = 0;
+let failures = 0, frames = 0, mbs = 0, runs = 0, qpN = 0, qpNear = 0;
 const classes = new Array<number>(19).fill(0);
 const seen: Record<string, number> = {};
 const see = (k: string, n = 1) => seen[k] = (seen[k] ?? 0) + n;
@@ -116,14 +130,17 @@ for (const [name, opts] of CASES) {
     const args = [...opts.split(" ").filter(Boolean), "--frames", FRAMES, "--quiet", "--no-progress"];
     try {
       await x264([...args, "--dump-trace", `${base}.x264t`, "-o", `${base}.264`, clip]);
-      await x264([...args, "-o", `${base}.plain.264`, clip]);
       const data = Deno.readFileSync(`${base}.264`);
-      if (!same(data, Deno.readFileSync(`${base}.plain.264`))) {
+      let traced = data;
+      const one: string[] = [];
+      if (opts.includes("vbv")) {
         // With VBV and threads x264's output varies from run to run on its own.
-        await x264([...args, "-o", `${base}.again.264`, clip]);
-        if (same(Deno.readFileSync(`${base}.plain.264`), Deno.readFileSync(`${base}.again.264`))) bad.push(`${clip}: stream changes when tracing`);
-        else unstable++;
+        one.push("--threads", "1");
+        await x264([...args, ...one, "--dump-trace", `${base}.one.x264t`, "-o", `${base}.one.264`, clip]);
+        traced = Deno.readFileSync(`${base}.one.264`);
       }
+      await x264([...args, ...one, "-o", `${base}.plain.264`, clip]);
+      if (!same(traced, Deno.readFileSync(`${base}.plain.264`))) bad.push(`${clip}: stream changes when tracing`);
       const stream = new Stream(data), trace = new Trace(Deno.readFileSync(`${base}.x264t`));
       if (stream.nals.reduce((s, n) => s + n.size, 0) !== data.length) bad.push(`${clip}: NAL sizes do not sum to the file size`);
       if (trace.frames.length !== stream.pics.length) bad.push(`${clip}: ${stream.pics.length} frames, trace has ${trace.frames.length}`);
@@ -168,6 +185,14 @@ for (const [name, opts] of CASES) {
         if (!tf.look) bad.push(`${clip} frame ${info.id}: no lookahead record`);
         if (bad.length > 12) break;
       }
+      const want = await ffmpegMd5(`${base}.264`), recon = new Reconstructor(stream);
+      if (want.length !== stream.pics.length) bad.push(`${clip}: ffmpeg decodes ${want.length} frames, not ${stream.pics.length}`);
+      const wrong: number[] = [];
+      for (const info of stream.pics) {
+        const got = createHash("md5").update(recon.picture(info.id).cropped(info.sps)).digest("hex");
+        if (got !== want[info.display]) wrong.push(info.id);
+      }
+      if (wrong.length) bad.push(`${clip}: samples differ from ffmpeg in ${wrong.length} frames, first in coding order ${wrong[0]} (${stream.pics[wrong[0]].type})`);
     } catch (e) {
       bad.push(`${clip}: ${(e as Error).message}`);
     }
@@ -197,6 +222,5 @@ await Deno.remove(tmp, { recursive: true });
 console.log("\ncoverage: " + CLASS_NAMES.map((n, i) => `${n} ${classes[i]}`).join(", "));
 console.log("coverage: " + Object.entries(seen).map(([k, v]) => `${k} ${v}`).join(", "));
 if (qpN) console.log(`traced QP offsets put ${(qpNear / qpN * 100).toFixed(2)}% of ${qpN} coded QPs within 1.5 of ratecontrol QP plus offset`);
-if (unstable) console.log(`${unstable} encode(s) skipped the identity check: x264 gave different output on a plain re-run`);
 console.log(`\n${runs} encodes, ${frames} frames, ${mbs} macroblocks checked in ${((performance.now() - t0) / 1000).toFixed(0)} s; ${failures} failing case(s)`);
 Deno.exit(failures ? 1 : 0);

@@ -41,6 +41,7 @@ the ledger residue; anything but zero is a parser bug.
     src/cabac.ts      CABAC decoder that prices each bin
     src/slicedata.ts  macroblock layer for both entropy coders, vector prediction, the ledger
     src/stream.ts     NAL units to pictures, reference lists, per-frame decode
+    src/recon.ts      prediction, residual and deblocking: the decoded samples and the steps to them
     src/trace.ts      reader for the --dump-trace sidecar
     src/cli.ts        command line
     test/run.ts       encodes a matrix of settings and checks every macroblock
@@ -56,4 +57,5 @@ The trace format is described in `encoder/trace.h`.
 For every frame of every encode the test checks that the ledger closes, that
 each slice ends on its stop bit, and that macroblock types, partitions, QPs,
 CBPs, intra modes, reference indices and vectors equal the encoder's record.
-It also checks that the stream is byte-identical with and without tracing.
+The reconstructed samples must equal what ffmpeg decodes, and the stream must be
+byte-identical with and without tracing. Set `FFMPEG` to use a particular ffmpeg.
