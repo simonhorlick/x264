@@ -1,15 +1,17 @@
 // Encodes a matrix of x264 settings with --dump-trace and checks, for every
 // frame, that the bit ledger closes, that the parsed decisions equal the
 // encoder's own record, and that the reconstructed samples equal ffmpeg's.
+// Checks that the rest of the trace is consistent with the stream and itself.
 // Also checks that tracing leaves the stream unchanged.
 //
 //   deno task test [clip.y4m ...]        clips default to $X264_CLIPS/*_cif.y4m
 import { createHash } from "node:crypto";
 import { Reconstructor } from "../src/recon.ts";
-import { Stream } from "../src/stream.ts";
-import { Trace } from "../src/trace.ts";
+import { type PicInfo, Stream } from "../src/stream.ts";
+import { Trace, type TraceFrame } from "../src/trace.ts";
 import { Unsupported } from "../src/params.ts";
 import { CLASS_NAMES } from "../src/pic.ts";
+import { mbSsd, Y4m } from "../src/y4m.ts";
 
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const X264 = Deno.env.get("X264") ?? ROOT + "x264";
@@ -50,6 +52,7 @@ const CASES: [string, string][] = [
   ["short gop", "--keyint 5 --min-keyint 5"],
   ["intra only", "--keyint 1"],
   ["intra refresh", "--intra-refresh --keyint 12"],
+  ["intra refresh, no psy", "--intra-refresh --keyint 12 --no-psy"],
   ["no 8x8dct, small partitions", "--no-8x8dct --partitions all --preset slow"],
   ["qp 1", "--qp 1"],
   ["qp 1 no psy (PCM)", "--qp 1 --psy-rd 0:0 --preset slow"],
@@ -109,6 +112,41 @@ function same(a: Uint8Array, b: Uint8Array) {
   return true;
 }
 
+/** The lookahead, ratecontrol, frame type and analysis records of one frame. */
+function checkTrace(trace: Trace, f: TraceFrame, info: PicInfo, stream: Stream): string[] {
+  const out: string[] = [], n = trace.mbW * trace.mbH;
+  if (!f.look || !f.rate || !f.slicetype || !f.analysisOffset) return ["incomplete trace"];
+  if (Math.abs(f.rate.qp - f.qpAvgRc) > 0.01 && !f.rate.vbv) out.push(`ratecontrol QP ${f.rate.qp}, frame record ${f.qpAvgRc}`);
+  const type = { I: "IDR", i: "I", P: "P", B: "Bref", b: "B" }[info.type];
+  if (f.slicetype.type !== type) out.push(`frame type ${f.slicetype.type}, stream ${type}`);
+  if (f.slicetype.type !== "Bref" && f.slicetype.type !== "B") {
+    let run = 0;
+    for (let d = info.display - 1; d >= 0 && /[bB]/.test(stream.pics[stream.order[d]].type); d--) run++;
+    if (f.slicetype.bframes !== run) out.push(`${f.slicetype.bframes} B-frames before it, stream ${run}`);
+  }
+  const { costs, n: side } = f.slicetype, { distL0, distL1, cost, costIntra } = f.look;
+  if (cost >= 0 && costs[distL0 * side + distL1] !== cost) out.push("lookahead cost is not the one in the matrix");
+  if (costIntra >= 0 && costs[0] !== costIntra) out.push("lookahead intra cost is not the one in the matrix");
+  // MB-tree's offset follows from the inherited cost, up to a constant for weighted prediction.
+  const qcomp = Number(stream.x264?.options.qcomp ?? 0.6);
+  if (f.look.keptAsRef && stream.x264?.options.mbtree === "1") {
+    let lo = Infinity, hi = -Infinity;
+    for (let m = 0; m < n; m++) {
+      const l = trace.lookMb(f, m)!, intra = Math.round(l.scaledIntra);
+      if (!intra) continue;
+      const d = l.total - (l.aq - 5 * (1 - qcomp) * Math.log2((intra + l.propagate * 2) / intra));
+      lo = Math.min(lo, d), hi = Math.max(hi, d), treeN++;
+    }
+    // x264 finishes the offsets of the references it expects next. When a keyframe changes that plan,
+    // the inherited cost of a frame can move on without its offsets.
+    see("references with MB-tree offsets");
+    if (hi - lo > 0.05 && stream.pics.slice(info.id).some((p) => p.idr && p.display > info.display && p.display <= info.display + 4)) {
+      see("references with stale MB-tree offsets, before a keyframe");
+    } else if (hi - lo > 0.05) out.push(`MB-tree offsets are ${lo.toFixed(2)} to ${hi.toFixed(2)} from what the inherited cost gives`);
+  }
+  return out;
+}
+
 let clips = Deno.args.filter((a) => !a.startsWith("-"));
 if (!clips.length) {
   for await (const e of Deno.readDir(CLIPS)) if (e.name.endsWith("_cif.y4m")) clips.push(`${CLIPS}/${e.name}`);
@@ -116,7 +154,7 @@ if (!clips.length) {
 }
 const only = Deno.env.get("ONLY");
 const tmp = await Deno.makeTempDir({ prefix: "x264-analyser-" });
-let failures = 0, frames = 0, mbs = 0, runs = 0, qpN = 0, qpNear = 0;
+let failures = 0, frames = 0, mbs = 0, runs = 0, qpN = 0, qpNear = 0, treeN = 0, ssdN = 0;
 const classes = new Array<number>(19).fill(0);
 const seen: Record<string, number> = {};
 const see = (k: string, n = 1) => seen[k] = (seen[k] ?? 0) + n;
@@ -182,7 +220,10 @@ for (const [name, opts] of CASES) {
           qpN += n, qpNear += near;
           if (n > 40 && near / n < 0.9) bad.push(`${clip} frame ${info.id}: traced QP offsets explain only ${near} of ${n} macroblock QPs`);
         }
-        if (!tf.look) bad.push(`${clip} frame ${info.id}: no lookahead record`);
+        if (opts === "--mv-trellis" && info.type === "P" && !tf.layers.some((l) => l.name.startsWith("mv-trellis"))) {
+          bad.push(`${clip} frame ${info.id}: x264_trace_value left no layer`);
+        }
+        for (const d of checkTrace(trace, tf, info, stream)) bad.push(`${clip} frame ${info.id} (${info.type}): ${d}`);
         if (bad.length > 12) break;
       }
       const want = await ffmpegMd5(`${base}.264`), recon = new Reconstructor(stream);
@@ -191,6 +232,26 @@ for (const [name, opts] of CASES) {
       for (const info of stream.pics) {
         const got = createHash("md5").update(recon.picture(info.id).cropped(info.sps)).digest("hex");
         if (got !== want[info.display]) wrong.push(info.id);
+      }
+      // The encoder's distortion must be what the reconstruction gives against the source, before deblocking.
+      if (!opts.includes("--vf")) {
+        const source = new Y4m(Deno.readFileSync(clip));
+        for (const type of "IPbB") {
+          const info = stream.pics.findLast((p) => p.type === type);
+          if (!info) continue;
+          const src = source.frame(info.display)!, pre = recon.detail(info.id).pre!, tf = trace.frames[info.id];
+          for (let m = 0; m < trace.mbW * trace.mbH; m++) {
+            const got = mbSsd(src, pre, m), want = trace.analysisMb(tf, m)!;
+            if (want.masked) {
+              see("macroblocks masked by intra refresh");
+              continue;
+            }
+            ssdN++;
+            if (got[0] === want.ssd[0] && got[1] === want.ssd[1]) continue;
+            bad.push(`${clip} frame ${info.id} (${type}) mb ${m}: error against the source is ${got}, encoder says ${want.ssd}`);
+            break;
+          }
+        }
       }
       if (wrong.length) bad.push(`${clip}: samples differ from ffmpeg in ${wrong.length} frames, first in coding order ${wrong[0]} (${stream.pics[wrong[0]].type})`);
     } catch (e) {
@@ -221,6 +282,7 @@ for (const [name, opts] of UNSUPPORTED) {
 await Deno.remove(tmp, { recursive: true });
 console.log("\ncoverage: " + CLASS_NAMES.map((n, i) => `${n} ${classes[i]}`).join(", "));
 console.log("coverage: " + Object.entries(seen).map(([k, v]) => `${k} ${v}`).join(", "));
+if (treeN) console.log(`MB-tree offsets reproduced for ${treeN} macroblocks, distortion for ${ssdN}`);
 if (qpN) console.log(`traced QP offsets put ${(qpNear / qpN * 100).toFixed(2)}% of ${qpN} coded QPs within 1.5 of ratecontrol QP plus offset`);
 console.log(`\n${runs} encodes, ${frames} frames, ${mbs} macroblocks checked in ${((performance.now() - t0) / 1000).toFixed(0)} s; ${failures} failing case(s)`);
 Deno.exit(failures ? 1 : 0);

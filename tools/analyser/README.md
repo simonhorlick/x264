@@ -43,10 +43,20 @@ the ledger residue; anything but zero is a parser bug.
     src/stream.ts     NAL units to pictures, reference lists, per-frame decode
     src/recon.ts      prediction, residual and deblocking: the decoded samples and the steps to them
     src/trace.ts      reader for the --dump-trace sidecar
+    src/y4m.ts        reader for the source clip
     src/cli.ts        command line
     test/run.ts       encodes a matrix of settings and checks every macroblock
 
-The trace format is described in `encoder/trace.h`.
+The trace format is described in `encoder/trace.h`. Besides the final decisions
+it holds the lookahead's costs and vectors, MB-tree and AQ offsets, the SATD and
+rate-distortion cost of every mode x264 tried, ratecontrol state, and how each
+frame got its type.
+
+To look at a number of your own, call this anywhere in macroblock analysis:
+
+    x264_trace_value( h, 1, "my experiment", value );
+
+It becomes a layer of the trace, one value per macroblock.
 
 ## Tests
 
@@ -57,5 +67,6 @@ The trace format is described in `encoder/trace.h`.
 For every frame of every encode the test checks that the ledger closes, that
 each slice ends on its stop bit, and that macroblock types, partitions, QPs,
 CBPs, intra modes, reference indices and vectors equal the encoder's record.
-The reconstructed samples must equal what ffmpeg decodes, and the stream must be
+The reconstructed samples must equal what ffmpeg decodes, and their error against
+the source must equal x264's. MB-tree offsets must follow from the traced costs, and the stream must be
 byte-identical with and without tracing. Set `FFMPEG` to use a particular ffmpeg.
