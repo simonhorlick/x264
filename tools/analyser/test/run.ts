@@ -1,0 +1,202 @@
+// Encodes a matrix of x264 settings with --dump-trace and checks, for every
+// frame, that the bit ledger closes and that the parsed decisions equal the
+// encoder's own record. Also checks that tracing leaves the stream unchanged.
+//
+//   deno task test [clip.y4m ...]        clips default to $X264_CLIPS/*_cif.y4m
+import { Stream } from "../src/stream.ts";
+import { Trace } from "../src/trace.ts";
+import { Unsupported } from "../src/params.ts";
+import { CLASS_NAMES } from "../src/pic.ts";
+
+const ROOT = new URL("../../../", import.meta.url).pathname;
+const X264 = Deno.env.get("X264") ?? ROOT + "x264";
+const CLIPS = Deno.env.get("X264_CLIPS") ?? Deno.env.get("HOME") + "/x264-clips";
+const FRAMES = Deno.env.get("FRAMES") ?? "24";
+
+const CASES: [string, string][] = [
+  ["defaults", ""],
+  ["ultrafast", "--preset ultrafast"],
+  ["superfast", "--preset superfast"],
+  ["faster", "--preset faster"],
+  ["slow", "--preset slow"],
+  ["veryslow", "--preset veryslow"],
+  ["placebo", "--preset placebo"],
+  ["baseline", "--profile baseline"],
+  ["main", "--profile main"],
+  ["cavlc", "--no-cabac"],
+  ["cavlc slower all partitions", "--no-cabac --preset slower --partitions all"],
+  ["cavlc low qp", "--no-cabac --qp 4"],
+  ["cavlc high qp", "--no-cabac --qp 48"],
+  ["temporal direct", "--direct temporal"],
+  ["temporal direct cavlc", "--direct temporal --no-cabac --preset slow"],
+  ["direct auto, 16 b-frames", "--direct auto --bframes 16 --b-adapt 2"],
+  ["no b-pyramid", "--b-pyramid none --bframes 5"],
+  ["strict b-pyramid", "--b-pyramid strict --bframes 6 --b-adapt 0"],
+  ["no b-frames", "--bframes 0"],
+  ["4 slices", "--slices 4"],
+  ["slice max size", "--slice-max-size 400"],
+  ["slice max mbs", "--slice-max-mbs 50 --no-cabac"],
+  ["constrained intra", "--constrained-intra"],
+  ["constrained intra cavlc", "--constrained-intra --no-cabac --qp 30"],
+  ["16 refs", "--ref 16 --preset slow"],
+  ["1 ref", "--ref 1"],
+  ["weightp 1", "--weightp 1"],
+  ["no weightb", "--no-weightb --weightp 0"],
+  ["open gop", "--open-gop --keyint 8 --min-keyint 2"],
+  ["short gop", "--keyint 5 --min-keyint 5"],
+  ["intra only", "--keyint 1"],
+  ["intra refresh", "--intra-refresh --keyint 12"],
+  ["no 8x8dct, small partitions", "--no-8x8dct --partitions all --preset slow"],
+  ["qp 1", "--qp 1"],
+  ["qp 1 no psy (PCM)", "--qp 1 --psy-rd 0:0 --preset slow"],
+  ["qp 51", "--qp 51"],
+  ["crf 40", "--crf 40"],
+  ["vbv", "--vbv-maxrate 200 --vbv-bufsize 60"],
+  ["cbr filler", "--bitrate 800 --vbv-maxrate 800 --vbv-bufsize 400 --nal-hrd cbr"],
+  ["zerolatency", "--tune zerolatency"],
+  ["sliced threads", "--sliced-threads --threads 4"],
+  ["frame threads", "--threads 6"],
+  ["1 thread", "--threads 1"],
+  ["aud, sps-id, stitchable", "--aud --sps-id 3 --stitchable"],
+  ["no deblock", "--no-deblock"],
+  ["deblock offsets", "--deblock -2:1"],
+  ["jvt matrices", "--cqm jvt"],
+  ["tesa, long vectors", "--me tesa --merange 48 --subme 9"],
+  ["no fast pskip, no decimate", "--no-fast-pskip --no-dct-decimate --trellis 0"],
+  ["no mbtree, aq 2", "--no-mbtree --aq-mode 2"],
+  ["film grain tune", "--tune grain"],
+];
+if (await exists(ROOT + "encoder/mvtrellis.c")) CASES.push(["mv trellis", "--mv-trellis"]);
+
+const UNSUPPORTED: [string, string][] = [
+  ["interlaced", "--tff"],
+  ["10-bit", "--output-depth 10"],
+  ["4:4:4", "--output-csp i444"],
+  ["lossless", "--qp 0"],
+];
+
+async function exists(p: string) {
+  try {
+    await Deno.stat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function x264(args: string[]) {
+  const out = await new Deno.Command(X264, { args, stdout: "piped", stderr: "piped" }).output();
+  if (!out.success) throw new Error(`x264 ${args.join(" ")}\n${new TextDecoder().decode(out.stderr).trim()}`);
+}
+
+function same(a: Uint8Array, b: Uint8Array) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+let clips = Deno.args.filter((a) => !a.startsWith("-"));
+if (!clips.length) {
+  for await (const e of Deno.readDir(CLIPS)) if (e.name.endsWith("_cif.y4m")) clips.push(`${CLIPS}/${e.name}`);
+  clips.sort();
+}
+const only = Deno.env.get("ONLY");
+const tmp = await Deno.makeTempDir({ prefix: "x264-analyser-" });
+let failures = 0, frames = 0, mbs = 0, runs = 0, unstable = 0, qpN = 0, qpNear = 0;
+const classes = new Array<number>(19).fill(0);
+const seen: Record<string, number> = {};
+const see = (k: string, n = 1) => seen[k] = (seen[k] ?? 0) + n;
+const t0 = performance.now();
+
+for (const [name, opts] of CASES) {
+  if (only && !name.includes(only)) continue;
+  const bad: string[] = [];
+  for (const clip of clips) {
+    const base = `${tmp}/t`;
+    const args = [...opts.split(" ").filter(Boolean), "--frames", FRAMES, "--quiet", "--no-progress"];
+    try {
+      await x264([...args, "--dump-trace", `${base}.x264t`, "-o", `${base}.264`, clip]);
+      await x264([...args, "-o", `${base}.plain.264`, clip]);
+      const data = Deno.readFileSync(`${base}.264`);
+      if (!same(data, Deno.readFileSync(`${base}.plain.264`))) {
+        // With VBV and threads x264's output varies from run to run on its own.
+        await x264([...args, "-o", `${base}.again.264`, clip]);
+        if (same(Deno.readFileSync(`${base}.plain.264`), Deno.readFileSync(`${base}.again.264`))) bad.push(`${clip}: stream changes when tracing`);
+        else unstable++;
+      }
+      const stream = new Stream(data), trace = new Trace(Deno.readFileSync(`${base}.x264t`));
+      if (stream.nals.reduce((s, n) => s + n.size, 0) !== data.length) bad.push(`${clip}: NAL sizes do not sum to the file size`);
+      if (trace.frames.length !== stream.pics.length) bad.push(`${clip}: ${stream.pics.length} frames, trace has ${trace.frames.length}`);
+      for (const info of stream.pics) {
+        const dec = stream.decode(info.id);
+        frames++, mbs += dec.pic.n;
+        for (let m = 0; m < dec.pic.n; m++) classes[dec.pic.cls[m]]++;
+        if (info.slices.length > 1) see("frames with several slices");
+        for (const sl of info.slices) {
+          see(sl.pps.cabac ? "CABAC slices" : "CAVLC slices");
+          if (sl.hdr.reorder[0].length || sl.hdr.reorder[1].length) see("slices with reference reordering");
+          if (sl.hdr.mmco) see("slices with MMCO");
+          if (sl.hdr.weights) see("slices with explicit weights");
+          if (sl.hdr.type === 1) see(sl.hdr.directSpatial ? "spatial direct slices" : "temporal direct slices");
+          if (new Set(sl.lists[0]).size < sl.lists[0].length) see("slices with a duplicated reference");
+        }
+        see("emulation prevention bytes", dec.overhead.emulationPrevention / 8);
+        if (info.type === "i") see("non-IDR I frames");
+        if (Math.abs(dec.residue) > 1e-6) bad.push(`${clip} frame ${info.id}: ledger off by ${dec.residue} bits`);
+        if (!dec.slices.every((s) => s.closed)) bad.push(`${clip} frame ${info.id}: slice does not end on its stop bit`);
+        if (dec.slices.reduce((s, r) => s + r.mbCount, 0) !== dec.pic.n) bad.push(`${clip} frame ${info.id}: macroblock count`);
+        const tf = trace.frames[info.id];
+        if (!tf) continue;
+        if (tf.poc !== info.poc || tf.size !== info.bytes || tf.frame !== info.display) {
+          bad.push(`${clip} frame ${info.id}: poc ${info.poc}/${tf.poc} bytes ${info.bytes}/${tf.size} display ${info.display}/${tf.frame}`);
+          continue;
+        }
+        for (const d of trace.compare(tf, dec.pic, 3)) bad.push(`${clip} frame ${info.id} (${info.type}): ${d}`);
+        // The traced QP offsets must explain the coded QPs. Only macroblocks that code a QP count,
+        // and ratecontrol must hold one QP for the frame, so VBV and QP-RD presets are left out, as is
+        // intra refresh, where x264 lowers the QP of the refreshed columns on purpose.
+        if (tf.look && !/vbv|bitrate|veryslow|placebo|subme|qp 51|qp 1\b|intra-refresh/.test(opts)) {
+          let n = 0, near = 0;
+          for (let m = 0; m < dec.pic.n; m++) {
+            if (!dec.pic.cbp[m] && dec.pic.cls[m] !== 2) continue;
+            n++;
+            if (Math.abs(dec.pic.qp[m] - (tf.qpAvgRc + trace.lookMb(tf, m)!.applied)) <= 1.51) near++;
+          }
+          qpN += n, qpNear += near;
+          if (n > 40 && near / n < 0.9) bad.push(`${clip} frame ${info.id}: traced QP offsets explain only ${near} of ${n} macroblock QPs`);
+        }
+        if (!tf.look) bad.push(`${clip} frame ${info.id}: no lookahead record`);
+        if (bad.length > 12) break;
+      }
+    } catch (e) {
+      bad.push(`${clip}: ${(e as Error).message}`);
+    }
+    runs++;
+  }
+  console.log(`${bad.length ? "FAIL" : "ok  "}  ${name}${opts ? `  (${opts})` : ""}`);
+  for (const b of bad.slice(0, 6)) console.log(`        ${b.replace(CLIPS + "/", "")}`);
+  if (bad.length) failures++;
+}
+
+for (const [name, opts] of UNSUPPORTED) {
+  if (only && !name.includes(only)) continue;
+  let msg = "accepted";
+  try {
+    await x264([...opts.split(" "), "--frames", "3", "--quiet", "--no-progress", "-o", `${tmp}/u.264`, clips[0]]);
+    const s = new Stream(Deno.readFileSync(`${tmp}/u.264`));
+    s.decode(0);
+  } catch (e) {
+    msg = e instanceof Unsupported ? `refused: ${e.message}` : `ERROR ${(e as Error).message}`;
+  }
+  const ok = msg.startsWith("refused");
+  console.log(`${ok ? "ok  " : "FAIL"}  unsupported ${name}  (${msg})`);
+  if (!ok) failures++;
+}
+
+await Deno.remove(tmp, { recursive: true });
+console.log("\ncoverage: " + CLASS_NAMES.map((n, i) => `${n} ${classes[i]}`).join(", "));
+console.log("coverage: " + Object.entries(seen).map(([k, v]) => `${k} ${v}`).join(", "));
+if (qpN) console.log(`traced QP offsets put ${(qpNear / qpN * 100).toFixed(2)}% of ${qpN} coded QPs within 1.5 of ratecontrol QP plus offset`);
+if (unstable) console.log(`${unstable} encode(s) skipped the identity check: x264 gave different output on a plain re-run`);
+console.log(`\n${runs} encodes, ${frames} frames, ${mbs} macroblocks checked in ${((performance.now() - t0) / 1000).toFixed(0)} s; ${failures} failing case(s)`);
+Deno.exit(failures ? 1 : 0);

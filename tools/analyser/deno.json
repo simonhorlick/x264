@@ -1,0 +1,7 @@
+{
+  "tasks": {
+    "analyse": "deno run --allow-read --allow-write src/cli.ts",
+    "test": "deno run --allow-read --allow-write --allow-run --allow-env test/run.ts"
+  },
+  "fmt": { "lineWidth": 120 }
+}
