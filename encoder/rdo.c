@@ -159,6 +159,12 @@ static inline int ssd_mb( x264_t *h )
     return i_ssd;
 }
 
+static ALWAYS_INLINE int mb_skip_size_cabac( x264_t *h, int b_skip )
+{
+    int ctx = h->mb.cache.i_neighbour_skip + (h->sh.i_type == SLICE_TYPE_P ? 11 : 24);
+    return x264_cabac_size_decision_noup2( &h->cabac.state[ctx], b_skip );
+}
+
 static int rd_cost_mb( x264_t *h, int i_lambda2 )
 {
     int b_transform_bak = h->mb.b_transform_8x8;
@@ -175,12 +181,15 @@ static int rd_cost_mb( x264_t *h, int i_lambda2 )
 
     if( IS_SKIP( h->mb.i_type ) )
     {
-        i_bits = (1 * i_lambda2 + 128) >> 8;
+        int f8_bits = h->param.b_cabac ? mb_skip_size_cabac( h, 1 ) : 256;
+        i_bits = ( (uint64_t)f8_bits * i_lambda2 + 32768 ) >> 16;
     }
     else if( h->param.b_cabac )
     {
         x264_cabac_t cabac_tmp;
         COPY_CABAC;
+        if( h->sh.i_type != SLICE_TYPE_I )
+            cabac_tmp.f8_bits_encoded += mb_skip_size_cabac( h, 0 );
         macroblock_size_cabac( h, &cabac_tmp );
         i_bits = ( (uint64_t)cabac_tmp.f8_bits_encoded * i_lambda2 + 32768 ) >> 16;
     }

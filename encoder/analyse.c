@@ -3348,6 +3348,8 @@ skip_analysis:
                 i_bskip_cost = ssd_mb( h );
                 /* 6 = minimum cavlc cost of a non-skipped MB */
                 b_skip = h->mb.b_skip_mc = i_bskip_cost <= ((6 * analysis.i_lambda2 + 128) >> 8);
+                if( h->param.b_cabac )
+                    i_bskip_cost += ((uint64_t)mb_skip_size_cabac( h, 1 ) * analysis.i_lambda2 + 32768) >> 16;
             }
             else if( !h->mb.b_direct_auto_write )
             {
@@ -3404,7 +3406,8 @@ skip_analysis:
             if( analysis.i_mbrd && analysis.b_early_terminate && analysis.i_cost16x16direct <= i_cost * 33/32 )
             {
                 mb_analyse_b_rd( h, &analysis, i_cost );
-                if( i_bskip_cost < analysis.i_rd16x16direct &&
+                /* With CABAC, direct without residual costs the same as skip, so a tie has to count as skip. */
+                if( i_bskip_cost <= analysis.i_rd16x16direct &&
                     i_bskip_cost < analysis.i_rd16x16bi &&
                     i_bskip_cost < analysis.l0.i_rd16x16 &&
                     i_bskip_cost < analysis.l1.i_rd16x16 )
