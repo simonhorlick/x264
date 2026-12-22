@@ -62,11 +62,13 @@ without it, and open the results:
     deno task web out
 
 Each clip is encoded at four CRFs (`--crf`, `--qp` or `--bitrate` for others),
-the first 60 frames of it unless `--frames` says otherwise (`--frames 0` is the
-whole clip), with one thread so that the decisions do not depend on timing. Clips are the `.y4m` files and directories
+the first 1000 frames of it unless `--frames` says otherwise (`--frames 60` for a
+quick look, `--frames 0` for the whole clip), with one thread so that the
+decisions do not depend on timing. Clips are the `.y4m` files and directories
 named, or else those in `/mnt/pool/testclips`. What cannot be analysed is left
 out and listed with the reason. A run can be stopped and started again, or given
-more clips later: what is there and was made the same way is kept.
+more clips later: what is there and was made the same way is kept. Changing
+`--frames` encodes all but the shortest clips again.
 `deno task clips --help` lists all options.
 
 The page then opens on an overview: BD-rate on luma PSNR and SSIM, size, quality,
@@ -86,8 +88,10 @@ to before deblocking, so for those the page of a clip, which measures what a
 decoder shows, can differ by a few hundredths of a dB. Take the times as rough,
 since clips are encoded side by side with tracing on.
 
-Traces are most of what is stored: about 200 MB for 60 frames of a 1080p clip
-with two configurations at four rates. `--no-trace` leaves them out.
+Traces are most of what is stored: about 3 GB for 1000 frames of a 1080p clip
+with two configurations at four rates. `--no-trace` leaves them out. The page
+unpacks the traces of the clip it shows, to about 2.6 GB each at 1080p and 11 GB
+at 4K for 1000 frames, which the browser has to find room for on its disk.
 
 ## Command line
 

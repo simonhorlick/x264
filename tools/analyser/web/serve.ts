@@ -47,6 +47,12 @@ if (files.length === 1 && (await Deno.stat(files[0])).isDirectory) {
   };
 }
 
+/** The bytes a request asks for, from the first up to but without the last. Null if all, or in a way not known here. */
+function rangeOf(req: Request, size: number): [number, number] | null {
+  const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") ?? "");
+  return m && +m[1] < size ? [+m[1], m[2] ? Math.min(size, +m[2] + 1) : size] : null;
+}
+
 /** The first `n` bytes. */
 function first(n: number): TransformStream<Uint8Array, Uint8Array> {
   return new TransformStream({
@@ -63,7 +69,10 @@ Deno.serve({ port, hostname, onListen: (a) => console.log(`http://${hostname}:${
   if (!path) return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
   const s = await find(path).catch(() => null), f = s && await Deno.open(s.path).catch(() => null);
   if (!s || !f) return new Response("Not found", { status: 404 });
-  return new Response(s.bytes === undefined ? f.readable : f.readable.pipeThrough(first(s.bytes)), {
-    headers: { "content-type": "application/octet-stream", "cache-control": "no-store" },
-  });
+  const headers = { "content-type": "application/octet-stream", "cache-control": "no-store", "accept-ranges": "bytes" };
+  const size = Math.min((await f.stat()).size, s.bytes ?? Infinity), range = rangeOf(req, size);
+  if (!range) return new Response(s.bytes === undefined ? f.readable : f.readable.pipeThrough(first(s.bytes)), { headers });
+  const [from, to] = range;
+  await f.seek(from, Deno.SeekMode.Start);
+  return new Response(f.readable.pipeThrough(first(to - from)), { status: 206, headers: { ...headers, "content-range": `bytes ${from}-${to - 1}/${size}` } });
 });

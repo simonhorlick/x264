@@ -124,8 +124,8 @@ export function traceLayers(t: Trace, f: TraceFrame, pic: Pic): { layer: Layer; 
   }
   const out = TRACE_LAYERS.map((layer) => ({ layer, values: got.get(layer.key)! })).filter((l) => l.values.some((v) => !Number.isNaN(v)));
   for (const u of f.layers) {
-    const signed = u.values.some((v) => v < 0);
-    out.push({ layer: { key: `u.${u.name}`, label: u.name, group: "Your layers", unit: "", digits: 2, signed, about: "Written by x264_trace_value." }, values: u.values });
+    const values = t.layerValues(f, u), signed = values.some((v) => v < 0);
+    out.push({ layer: { key: `u.${u.name}`, label: u.name, group: "Your layers", unit: "", digits: 2, signed, about: "Written by x264_trace_value." }, values });
   }
   return out;
 }

@@ -6,7 +6,7 @@ import { Planes } from "../src/recon.ts";
 import { FrameSummary, GROUPS } from "../src/summary.ts";
 import { Client, Closed } from "./client.ts";
 import { clipsPage, ClipsView, firstView, rateSwitch } from "./clips.ts";
-import { compareSignatures, FrameView, MbView, PixelView, ScanItem, StreamIndex } from "./engine.ts";
+import { compareSignatures, FrameView, MbView, PixelView, Remote, ScanItem, StreamIndex } from "./engine.ts";
 import { esc, GROUP_LABELS, int, num, pct, short, signed, TYPE_NAMES } from "./format.ts";
 import { Layer, PIC_LAYERS, TRACE_LAYERS } from "./layers.ts";
 import { differenceToRgba, DIVERGING, draw, gradient, planesToRgba, scaleOf, SEQUENTIAL, TINTS, View } from "./paint.ts";
@@ -36,7 +36,7 @@ const PATIENCE_MS = 150;
 
 const state = {
   sides: [] as Side[],
-  source: null as { name: string; data: Blob } | null,
+  source: null as Named | null,
   /** Counts up whenever files come or go, to recognise answers that are out of date. */
   generation: 0,
   /** Display position asked for, and the one on show. */
@@ -121,10 +121,11 @@ function readTheme() {
 
 // ---------- files ----------
 
-interface Named {
+interface Named<D = Blob | Remote> {
   name: string;
-  data: Blob;
+  data: D;
 }
+const isLocal = (f: Named): f is Named<Blob> => f.data instanceof Blob;
 
 async function kindOf(b: Blob): Promise<"stream" | "trace" | "source" | "container" | null> {
   const d = new Uint8Array(await b.slice(0, 64).arrayBuffer()), s = String.fromCharCode(...d);
@@ -143,12 +144,13 @@ async function load(files: Named[]) {
 /** Open files, and return what went wrong. */
 async function take(files: Named[]): Promise<string[]> {
   const { signal } = trip;
-  const kinds = await Promise.all(files.map((f) => kindOf(f.data))), problems: string[] = [];
-  const each = async (kind: string, f: (x: Named) => Promise<void>) => {
+  // Only sources are left on the server.
+  const kinds = await Promise.all(files.map((f) => isLocal(f) ? kindOf(f.data) : "source")), problems: string[] = [];
+  const each = async <D>(kind: string, f: (x: Named<D>) => Promise<void>) => {
     for (const [i, x] of files.entries()) {
       if (kinds[i] !== kind || signal.aborted) continue;
       try {
-        await f(x);
+        await f(x as Named<D>);
       } catch (e) {
         if (!(e instanceof Closed)) problems.push(`${x.name}: ${messageOf(e)}.`);
       }
@@ -165,7 +167,7 @@ async function take(files: Named[]): Promise<string[]> {
   return problems;
 }
 
-async function addStream({ name, data }: Named) {
+async function addStream({ name, data }: Named<Blob>) {
   const client = new Client(), { signal } = trip;
   let index: StreamIndex;
   try {
@@ -200,7 +202,7 @@ async function addStream({ name, data }: Named) {
   arrange();
 }
 
-async function addTrace({ name, data }: Named) {
+async function addTrace({ name, data }: Named<Blob>) {
   if (!state.sides.length) throw new Error("open the stream it belongs to first");
   let problem: unknown;
   // A stream still without a trace is the likelier owner.
@@ -805,11 +807,11 @@ async function navigate() {
   else scrollTo(0, 0);
   const { clip, rate } = l.at, p = clip.points.find((x) => x.rate === rate)!, encodes = p.b ? [p.a, p.b] : [p.a], problems: string[] = [];
   const file = (path: string) => ({ name: path.split("/").pop()!, url: l.files + path });
-  const get = async (what: string, list: Carried[]) => {
+  const get = async (what: string, list: Carried[], how: (c: Carried, signal: AbortSignal) => Promise<Named> = fetched) => {
     if (!list.length || signal.aborted) return;
     if (!problems.length) say(`Fetching ${what} of ${clip.name}…`);
     try {
-      const files = await Promise.all(list.map((c) => fetched(c, signal)));
+      const files = await Promise.all(list.map((c) => how(c, signal)));
       if (!signal.aborted) problems.push(...await take(files));
     } catch (e) {
       problems.push(`${messageOf(e)}.`);
@@ -820,7 +822,7 @@ async function navigate() {
   await get(encodes.length > 1 ? "the streams" : "the stream", encodes.map((e) => file(e.stream)));
   if (!state.sides.length) return;
   await get("the trace", encodes.flatMap((e) => e.trace ? [file(e.trace)] : []));
-  if (clip.source && l.sources) await get("the source", [{ name: clip.name, url: l.sources + encodeURIComponent(clip.name) }]);
+  if (clip.source && l.sources) await get("the source", [{ name: clip.name, url: l.sources + encodeURIComponent(clip.name) }], left);
 }
 
 async function openLibrary(c: NonNullable<typeof carried.CLIPS>) {
@@ -1032,8 +1034,24 @@ function key(e: KeyboardEvent) {
 type Carried = { name: string; url: string } | { name: string; gz: string };
 const carried = globalThis as { PRELOAD?: Carried[]; EXAMPLE?: Carried[]; CLIPS?: { results: string; files: string; sources?: string } };
 
-const unzipped = (b: Blob) => new Response(b.stream().pipeThrough(new DecompressionStream("gzip"))).blob();
-async function fetched(c: Carried, signal?: AbortSignal): Promise<Named> {
+/** Unpacks into many blobs, as the trace of a long clip is more than a page may hold in one piece. */
+async function unzipped(b: Blob): Promise<Blob> {
+  const parts: Blob[] = [];
+  let held: BlobPart[] = [], size = 0;
+  const flush = () => {
+    parts.push(new Blob(held));
+    held = [], size = 0;
+  };
+  await b.stream().pipeThrough(new DecompressionStream("gzip")).pipeTo(new WritableStream({
+    write(d) {
+      held.push(d);
+      if ((size += d.length) >= 1 << 26) flush();
+    },
+  }));
+  flush();
+  return new Blob(parts);
+}
+async function fetched(c: Carried, signal?: AbortSignal): Promise<Named<Blob>> {
   if ("url" in c) {
     const r = await fetch(c.url, { signal });
     if (!r.ok) throw new Error(`${c.name}: the server answered ${r.status}`);
@@ -1042,7 +1060,17 @@ async function fetched(c: Carried, signal?: AbortSignal): Promise<Named> {
   }
   return { name: c.name, data: await unzipped(new Blob([Uint8Array.from(atob(c.gz), (x) => x.charCodeAt(0))])) };
 }
-const bring = (l: Carried[]) => Promise.all(l.map((c) => fetched(c))).then(load).catch((e) => say(messageOf(e), true));
+/** A source, which takes gigabytes, stays where it is if the server sends parts of it. */
+async function left(c: Carried, signal?: AbortSignal): Promise<Named> {
+  if ("url" in c) {
+    const url = new URL(c.url, location.href).href, r = await fetch(url, { headers: { range: "bytes=0-0" }, signal });
+    const size = Number(/\/(\d+)$/.exec(r.headers.get("content-range") ?? "")?.[1]);
+    await r.body?.cancel();
+    if (r.status === 206 && size) return { name: c.name, data: { url, size } };
+  }
+  return fetched(c, signal);
+}
+const bring = (l: Carried[]) => Promise.all(l.map((c) => c.name.endsWith(".y4m") ? left(c) : fetched(c))).then(load).catch((e) => say(messageOf(e), true));
 
 readTheme();
 connect();

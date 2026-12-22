@@ -1,5 +1,6 @@
 import { B_8x8, B_L0_L0, B_BI_BI, CLASS_NAMES, I_16x16, I_4x4, I_8x8, I_PCM, P_8x8, P_L0, Pic } from "./pic.ts";
 import { qpOffset } from "./params.ts";
+import { ByteSource, inMemory } from "./y4m.ts";
 
 const FRAME_SIZE = 28, MB_SIZE = 168, LOOK_SIZE = 20, LOOK_MB_SIZE = 24, ANALYSIS_SIZE = 124, LAYER_NAME = 32;
 const X264_TYPES = ["auto", "IDR", "I", "P", "Bref", "B", "keyframe"];
@@ -19,15 +20,18 @@ export interface TraceFrame {
   qpAvg: number;
   /** Mean QP chosen by ratecontrol, before per-macroblock offsets. */
   qpAvgRc: number;
-  /** Byte offset of the first macroblock record. */
+  /** Where the frame's chunks are in the file. */
+  start: number;
+  end: number;
+  /** Offset of the first macroblock record from `start`, as are the other offsets. */
   mbOffset: number;
   look: TraceLookahead | null;
-  /** Byte offset of the first analysis record, 0 if there are none. */
+  /** Offset of the first analysis record, 0 if there are none. */
   analysisOffset: number;
   rate: TraceRate | null;
   slicetype: TraceSlicetype | null;
   /** Layers filled in by x264_trace_value; NaN where a macroblock has no value. */
-  layers: { name: string; values: Float32Array }[];
+  layers: { name: string; offset: number }[];
 }
 
 /** What x264's ratecontrol worked with. Buffer figures are bits, and 0 without VBV. */
@@ -134,10 +138,17 @@ export interface LookMb {
   mv: [number, number][];
 }
 
+/** Up to `max` characters, or a zero before that. */
+function text(v: DataView, o: number, max: number): string {
+  const s = new Uint8Array(v.buffer, v.byteOffset + o, max), end = s.indexOf(0);
+  return new TextDecoder().decode(end < 0 ? s : s.subarray(0, end));
+}
+
 /**
  * Reader for the sidecar written by x264 --dump-trace. x264 counts QPs from 0 at any depth where the
  * stream counts them from -qpOffset, and does not say which depth it is, so it has to be given.
  * QPs come out on the scale of the stream; costs and errors stay in units of the samples.
+ * A long clip's trace takes gigabytes, so only what there is once per frame is read at the start.
  */
 export class Trace {
   readonly mbW: number;
@@ -145,37 +156,47 @@ export class Trace {
   readonly options: string;
   /** Frames in coding order. */
   readonly frames: TraceFrame[] = [];
-  private readonly v: DataView;
-
+  private readonly src: ByteSource;
   private readonly qpOff: number;
+  /** The frame last looked at. */
+  private held: { f: TraceFrame; v: DataView } | null = null;
 
-  constructor(readonly data: Uint8Array, readonly bitDepth: number) {
-    const off = this.qpOff = qpOffset(bitDepth);
-    const v = this.v = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    const magic = new TextDecoder().decode(data.subarray(0, 7));
-    if (magic !== "X264TRC") throw new Error("not an x264 trace file");
-    if (data[7] !== 2) throw new Error(`trace version ${data[7]} is not supported`);
-    this.mbW = v.getUint32(8, true);
-    this.mbH = v.getUint32(12, true);
-    const optLen = v.getUint32(16, true);
-    this.options = new TextDecoder().decode(data.subarray(20, 20 + optLen));
+  constructor(data: Uint8Array | ByteSource, readonly bitDepth: number) {
+    const src = this.src = data instanceof Uint8Array ? inMemory(data) : data, off = this.qpOff = qpOffset(bitDepth);
+    let part: Uint8Array = new Uint8Array(0), from = 0;
+    /** The `n` bytes at `o`, reading some more as the next chunk is often a small one. */
+    const at = (o: number, n: number) => {
+      if (o < from || o + n > from + part.length) part = src.read(from = o, Math.min(src.size - o, Math.max(n, 8192)));
+      if (o + n > from + part.length) throw new Error("the trace is cut short");
+      return new DataView(part.buffer, part.byteOffset + o - from, n);
+    };
+    const top = at(0, 20);
+    if (text(top, 0, 7) !== "X264TRC") throw new Error("not an x264 trace file");
+    if (top.getUint8(7) !== 2) throw new Error(`trace version ${top.getUint8(7)} is not supported`);
+    this.mbW = top.getUint32(8, true);
+    this.mbH = top.getUint32(12, true);
+    const optLen = top.getUint32(16, true);
+    this.options = text(at(20, optLen), 0, optLen);
     let p = 20 + optLen;
-    while (p + 8 <= data.length) {
-      const tag = String.fromCharCode(data[p], data[p + 1], data[p + 2], data[p + 3]);
-      const size = v.getUint32(p + 4, true);
-      const body = p + 8;
+    while (p + 8 <= src.size) {
+      const h = at(p, 8), tag = text(h, 0, 4), size = h.getUint32(4, true), body = p + 8;
+      if (body + size > src.size) throw new Error("the trace is cut short");
+      const fixed = { FRAM: FRAME_SIZE, LOOK: LOOK_SIZE, RATE: size, SLTY: size, USER: LAYER_NAME }[tag] ?? 0, v = at(body, fixed);
+      const int = (o: number) => v.getInt32(o, true), float = (o: number) => v.getFloat32(o, true), byte = (o: number) => v.getUint8(o);
       if (tag === "FRAM") {
         this.frames.push({
-          frame: v.getInt32(body, true),
-          coded: v.getInt32(body + 4, true),
-          poc: v.getInt32(body + 8, true),
-          sliceType: String.fromCharCode(data[body + 12]),
-          refIdc: data[body + 13],
-          idr: !!data[body + 14],
-          size: v.getInt32(body + 16, true),
-          qpAvg: v.getFloat32(body + 20, true) - off,
-          qpAvgRc: v.getFloat32(body + 24, true) - off,
-          mbOffset: body + FRAME_SIZE,
+          frame: int(0),
+          coded: int(4),
+          poc: int(8),
+          sliceType: String.fromCharCode(byte(12)),
+          refIdc: byte(13),
+          idr: !!byte(14),
+          size: int(16),
+          qpAvg: float(20) - off,
+          qpAvgRc: float(24) - off,
+          start: p,
+          end: p,
+          mbOffset: 8 + FRAME_SIZE,
           look: null,
           analysisOffset: 0,
           rate: null,
@@ -185,56 +206,64 @@ export class Trace {
       }
       const f = this.frames[this.frames.length - 1];
       if (f) {
-        const int = (o: number) => v.getInt32(body + o, true), float = (o: number) => v.getFloat32(body + o, true);
+        const offset = body - f.start;
+        f.end = body + size;
         if (tag === "LOOK") {
           f.look = {
-            distL0: v.getInt16(body + 4, true),
-            distL1: v.getInt16(body + 6, true),
-            costIntra: v.getInt32(body + 8, true),
-            cost: v.getInt32(body + 12, true),
-            hasCosts: !!data[body + 16],
-            keptAsRef: !!data[body + 17],
-            mbOffset: body + LOOK_SIZE,
+            distL0: v.getInt16(4, true),
+            distL1: v.getInt16(6, true),
+            costIntra: int(8),
+            cost: int(12),
+            hasCosts: !!byte(16),
+            keptAsRef: !!byte(17),
+            mbOffset: offset + LOOK_SIZE,
           };
-        } else if (tag === "ANLS") f.analysisOffset = body;
+        } else if (tag === "ANLS") f.analysisOffset = offset;
         else if (tag === "RATE") {
           f.rate = {
-            abr: !!data[body + 4], twoPass: !!data[body + 5], vbv: !!data[body + 6], qp: float(8) - off, qpNoVbv: float(12) - off,
+            abr: !!byte(4), twoPass: !!byte(5), vbv: !!byte(6), qp: float(8) - off, qpNoVbv: float(12) - off,
             rateFactor: float(16), crfAvg: float(20), blurredComplexity: float(24), rceq: float(28), satd: int(32),
             bufferSize: float(36), bufferRate: float(40), bufferBefore: float(44), bufferAfter: float(48),
             sizePlanned: float(52), sizeMaximum: float(56), sizeEstimated: float(60),
           };
         } else if (tag === "SLTY") {
-          const n = int(116), plan = this.text(body + 52, 64);
-          const p = Number(v.getBigInt64(body + 32, true)), b = Number(v.getBigInt64(body + 40, true));
+          const n = int(116), plan = text(v, 52, 64);
+          const p = Number(v.getBigInt64(32, true)), b = Number(v.getBigInt64(40, true));
           f.slicetype = {
-            type: X264_TYPES[data[body + 4]] ?? "?", forced: X264_TYPES[data[body + 5]] ?? "?",
-            scenecut: data[body + 6] ? { intraCost: int(8), interCost: int(12), bias: float(16), gopSize: int(20) } : null,
-            scenecutRuledOut: !!data[body + 7], bframes: int(24), adapt: p || b ? { p, b } : null, plan, planPos: int(48),
+            type: X264_TYPES[byte(4)] ?? "?", forced: X264_TYPES[byte(5)] ?? "?",
+            scenecut: byte(6) ? { intraCost: int(8), interCost: int(12), bias: float(16), gopSize: int(20) } : null,
+            scenecutRuledOut: !!byte(7), bframes: int(24), adapt: p || b ? { p, b } : null, plan, planPos: int(48),
             costs: Int32Array.from({ length: n * n }, (_, i) => int(120 + i * 4)), n,
           };
-        } else if (tag === "USER") {
-          const values = Float32Array.from({ length: this.mbW * this.mbH }, (_, i) => float(LAYER_NAME + i * 4));
-          f.layers.push({ name: this.text(body, LAYER_NAME), values });
-        }
+        } else if (tag === "USER") f.layers.push({ name: text(v, 0, LAYER_NAME), offset: offset + LAYER_NAME });
       }
       p = body + size;
     }
   }
 
-  private text(p: number, max: number): string {
-    const s = this.data.subarray(p, p + max), end = s.indexOf(0);
-    return new TextDecoder().decode(end < 0 ? s : s.subarray(0, end));
+  /** The records of a frame, whose offsets count from its start. */
+  private of(f: TraceFrame): DataView {
+    if (this.held?.f !== f) {
+      const d = this.src.read(f.start, f.end - f.start);
+      this.held = { f, v: new DataView(d.buffer, d.byteOffset, d.length) };
+    }
+    return this.held.v;
+  }
+
+  /** What x264_trace_value was given for each macroblock. */
+  layerValues(f: TraceFrame, layer: TraceFrame["layers"][number]): Float32Array {
+    const v = this.of(f);
+    return Float32Array.from({ length: this.mbW * this.mbH }, (_, i) => v.getFloat32(layer.offset + i * 4, true));
   }
 
   /** The costs a macroblock was decided on, or null if the trace has none for the frame. */
   analysisMb(f: TraceFrame, mb: number): MbAnalysis | null {
     if (!f.analysisOffset) return null;
-    const v = this.v, o = f.analysisOffset + mb * ANALYSIS_SIZE, stages = this.data[o];
+    const v = this.of(f), o = f.analysisOffset + mb * ANALYSIS_SIZE, stages = v.getUint8(o);
     const int = (i: number) => v.getInt32(o + i, true);
     const row = (r: number) => stages >> r & 1 ? Int32Array.from({ length: 12 }, (_, i) => int(12 + r * 48 + i * 4)) : null;
     return {
-      masked: !!this.data[o + 1], lambda: int(4), lambda2: int(8) / 256, satd: row(0), rd: row(1),
+      masked: !!v.getUint8(o + 1), lambda: int(4), lambda2: int(8) / 256, satd: row(0), rd: row(1),
       bestInter: [int(108), int(112)], ssd: [int(116), int(120)],
     };
   }
@@ -243,7 +272,7 @@ export class Trace {
   lookMb(f: TraceFrame, mb: number): LookMb | null {
     const l = f.look;
     if (!l) return null;
-    const o = l.mbOffset + mb * LOOK_MB_SIZE, v = this.v;
+    const o = l.mbOffset + mb * LOOK_MB_SIZE, v = this.of(f);
     const aq = v.getFloat32(o, true), total = v.getFloat32(o + 4, true), inter = v.getUint16(o + 10, true);
     const intraCost = v.getUint16(o + 8, true);
     return {
@@ -255,7 +284,7 @@ export class Trace {
 
   /** x264's own size estimate for a macroblock, in bits. */
   mbBits(f: TraceFrame, mb: number): number {
-    return this.v.getInt32(f.mbOffset + mb * MB_SIZE + 164, true);
+    return this.of(f).getInt32(f.mbOffset + mb * MB_SIZE + 164, true);
   }
 
   /**
@@ -263,7 +292,7 @@ export class Trace {
    * stream. Returns one line per disagreement, up to `limit`.
    */
   compare(f: TraceFrame, pic: Pic, limit = 20): string[] {
-    const d = this.data, v = this.v, out: string[] = [];
+    const v = this.of(f), d = new Uint8Array(v.buffer, v.byteOffset, v.byteLength), out: string[] = [];
     const bad = (mb: number, what: string, got: unknown, want: unknown) => {
       if (out.length < limit) out.push(`mb ${mb} (${mb % pic.mbW},${(mb / pic.mbW) | 0}) ${what}: stream ${got}, encoder ${want}`);
     };

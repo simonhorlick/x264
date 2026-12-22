@@ -119,6 +119,13 @@ export interface Events {
 }
 export type Emit = <K extends keyof Events>(type: K, data: Events[K]) => void;
 
+/** A file left on the server, which sends parts of it. */
+export interface Remote {
+  /** Absolute, as a worker made from a blob has no address of its own. */
+  url: string;
+  size: number;
+}
+
 export interface Ops {
   open: (data: Blob | Uint8Array) => StreamIndex;
   scan: (withSignatures: boolean) => null;
@@ -128,7 +135,7 @@ export interface Ops {
   reference: (id: number) => Planes | null;
   mb: (id: number, mb: number) => MbView;
   trace: (data: Blob | Uint8Array) => TraceIndex;
-  source: (data: Blob | Uint8Array) => { count: number };
+  source: (data: Blob | Uint8Array | Remote) => { count: number };
 }
 export type OpName = keyof Ops;
 
@@ -142,10 +149,39 @@ const bytesOf = async (d: Blob | Uint8Array) => {
   return new Uint8Array(await d.arrayBuffer());
 };
 
+interface SyncRequest {
+  responseType: string;
+  readonly status: number;
+  readonly response: ArrayBuffer;
+  open(method: string, url: string, async: boolean): void;
+  setRequestHeader(name: string, value: string): void;
+  send(): void;
+}
+
 /** Read a file piecewise where the platform can do it synchronously, which only workers can. */
-async function sourceOf(d: Blob | Uint8Array): Promise<Uint8Array | ByteSource> {
-  const Sync = (globalThis as { FileReaderSync?: new () => { readAsArrayBuffer(b: Blob): ArrayBuffer } }).FileReaderSync;
-  if (d instanceof Uint8Array || !Sync) return await bytesOf(d);
+async function sourceOf(d: Blob | Uint8Array | Remote): Promise<Uint8Array | ByteSource> {
+  const { FileReaderSync: Sync, XMLHttpRequest: Xhr } = globalThis as {
+    FileReaderSync?: new () => { readAsArrayBuffer(b: Blob): ArrayBuffer };
+    XMLHttpRequest?: new () => SyncRequest;
+  };
+  if (d instanceof Uint8Array) return d;
+  if (!(d instanceof Blob)) {
+    const { url, size } = d;
+    if (!Sync || !Xhr) return await bytesOf(await (await fetch(url)).blob());
+    return {
+      size,
+      read(o, n) {
+        const x = new Xhr(), end = Math.min(o + n, size);
+        x.open("GET", url, false);
+        x.responseType = "arraybuffer";
+        x.setRequestHeader("range", `bytes=${o}-${end - 1}`);
+        x.send();
+        if (x.status !== 206 || x.response.byteLength !== end - o) throw new Error("the server no longer sends the source");
+        return new Uint8Array(x.response);
+      },
+    };
+  }
+  if (!Sync) return await bytesOf(d);
   const reader = new Sync();
   return { size: d.size, read: (o, n) => new Uint8Array(reader.readAsArrayBuffer(d.slice(o, o + n))) };
 }
@@ -279,7 +315,7 @@ export class Engine {
   }
 
   async trace(data: Blob | Uint8Array): Promise<TraceIndex> {
-    const t = new Trace(await bytesOf(data), this.stream.sps!.bitDepth), pics = this.stream.pics;
+    const t = new Trace(await sourceOf(data), this.stream.sps!.bitDepth), pics = this.stream.pics;
     if (t.frames.length !== pics.length) throw new Error(`the trace has ${t.frames.length} frames, the stream ${pics.length}`);
     const bad = t.frames.findIndex((f, i) => f.size !== pics[i].bytes || f.poc !== pics[i].poc);
     if (bad >= 0) throw new Error(`the trace is of another encode: frame ${pics[bad].display} has a different size or position`);
@@ -293,7 +329,7 @@ export class Engine {
     };
   }
 
-  async source(data: Blob | Uint8Array): Promise<{ count: number }> {
+  async source(data: Blob | Uint8Array | Remote): Promise<{ count: number }> {
     const y = new Y4m(await sourceOf(data)), sps = this.stream.sps!;
     if (y.width !== sps.width || y.height !== sps.height) {
       throw new Error(`the source is ${y.width}x${y.height}, the stream ${sps.width}x${sps.height}`);
@@ -310,13 +346,13 @@ export class Engine {
     for (const p of this.stream.pics) {
       await breathe();
       if (token !== this.qualityToken) return;
-      const src = y.frame(p.display, sps.bitDepth);
-      if (!src) continue;
       try {
+        const src = y.frame(p.display, sps.bitDepth);
+        if (!src) continue;
         const [luma, chroma] = frameSsd(this.recon.picture(p.id), src, sps);
         this.emit("quality", [{ id: p.id, luma: psnr(luma, n, sps.bitDepth), chroma: psnr(chroma, n / 2, sps.bitDepth) }]);
       } catch {
-        // The scan already reported the frame as broken.
+        // The scan already reported the frame as broken, or opening it will tell that the source is gone.
       }
     }
   }

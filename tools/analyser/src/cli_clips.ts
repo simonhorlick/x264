@@ -16,7 +16,7 @@ What is already in <dir> and was made the same way is kept, so a run can be stop
   --x264 <file>         encoder (default: $X264, or the one built in this tree)
   --x264-b <file>       encoder of configuration B, if another
   --crf <list>          rates (default 22,27,32,37); or --qp <list>, or --bitrate <list> in kb/s
-  --frames <n>          frames of each clip, 0 for all (default 60)
+  --frames <n>          frames of each clip, 0 for all (default 1000)
   --only <text>         clips whose name contains one of these, separated by commas
   --max-height <n>      leave out larger pictures
   --jobs <n>            clips encoded at a time (default: a third of the processors)
@@ -45,7 +45,7 @@ const count = (name: string, byDefault: number) => {
 
 // Values first: the options of x264 look like ours.
 const optsA = opt("--a") ?? "", optsB = opt("--b"), exeA = opt("--x264") ?? Deno.env.get("X264") ?? fileURLToPath(new URL("../../../x264", import.meta.url)), exeB = opt("--x264-b");
-const out = resolve(opt("-o") ?? fail(USAGE)), only = opt("--only")?.split(","), frames = count("--frames", 60), maxHeight = count("--max-height", 0);
+const out = resolve(opt("-o") ?? fail(USAGE)), only = opt("--only")?.split(","), frames = count("--frames", 1000), maxHeight = count("--max-height", 0);
 const jobs = Math.max(1, count("--jobs", Math.ceil(navigator.hardwareConcurrency / 3))), traces = !flag("--no-trace");
 const given = (["crf", "qp", "bitrate"] as const).map((m) => [m, opt(`--${m}`)] as const).filter(([, v]) => v !== undefined);
 if (given.length > 1) fail("give one of --crf, --qp and --bitrate");
@@ -155,6 +155,7 @@ interface Job {
   /** Where the outcome is kept, and what it depends on. */
   file: string;
   key: string;
+  /** Macroblocks in a frame. */
   weight: number;
 }
 const queue: Job[] = [];
@@ -193,7 +194,7 @@ if (done) console.log(`${done} of ${queue.length} were done before`);
 
 // The largest first, so that no long job is left for the end. Memory goes with the picture size,
 // so large pictures count for more than one job.
-todo.sort((a, b) => b.weight - a.weight);
+todo.sort((a, b) => b.weight * b.clip.frames - a.weight * a.clip.frames);
 const ROOM = jobs * 8160;
 let running = 0, used = 0, failures = 0;
 const t0 = performance.now(), idle: Worker[] = [];

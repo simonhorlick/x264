@@ -6,6 +6,7 @@ export interface ByteSource {
   size: number;
   read(offset: number, length: number): Uint8Array;
 }
+export const inMemory = (data: Uint8Array): ByteSource => ({ size: data.length, read: (o, n) => data.subarray(o, o + n) });
 
 /** Reduces a plane to `depth` bits with x264's error diffusion (dither_plane in filters/video/depth.c). */
 function dither(src: Samples, from: number, depth: number, w: number, h: number): Samples {
@@ -38,7 +39,7 @@ export class Y4m {
   private readonly src: ByteSource;
 
   constructor(data: Uint8Array | ByteSource) {
-    this.src = data instanceof Uint8Array ? { size: data.length, read: (o, n) => data.subarray(o, o + n) } : data;
+    this.src = data instanceof Uint8Array ? inMemory(data) : data;
     const top = this.src.read(0, Math.min(this.src.size, 4096)), end = top.indexOf(10);
     const head = new TextDecoder().decode(top.subarray(0, Math.max(0, end)));
     if (!head.startsWith("YUV4MPEG2 ")) throw new Error("not a y4m file");
