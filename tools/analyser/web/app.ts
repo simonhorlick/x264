@@ -1,5 +1,5 @@
 // The page: loads files, keeps track of what is shown, and connects the parts.
-import { anchorOf, Clip, Results, RESULTS_VERSION } from "../src/clips.ts";
+import { anchorOf, Clip, isCut, Results, RESULTS_VERSION } from "../src/clips.ts";
 import { DIFF_KINDS, DIFF_LABELS, incomparable } from "../src/diff.ts";
 import type { Samples } from "../src/pic.ts";
 import { Planes } from "../src/recon.ts";
@@ -862,6 +862,9 @@ function renderControls() {
   $("clips").hidden = !overview();
   $("add-label").textContent = any ? "Add files" : library ? "Open files" : "Choose files";
   renderCrumb();
+  const at = library?.at?.clip, cut = $("tl-cut");
+  cut.hidden = !at || !isCut(at);
+  if (at && isCut(at)) cut.innerHTML = `The first ${at.frames} of the clip's ${at.total} frames; only these were encoded. <code>deno task clips --frames 0</code> encodes them all.`;
   $("views").hidden = $("ov-diff-l").hidden = !comparing();
   const chip = (tag: string, text: string) => `<span class="chip">${tag ? `<b>${tag}</b>` : ""}<span>${text}</span><button type="button" data-remove="${tag || "A"}" aria-label="Close ${esc(text)}">×</button></span>`;
   $("files").innerHTML = state.sides.map((s) => chip(s.tag, esc(s.name) + (s.traceName ? ` <small>+ ${esc(s.traceName)}</small>` : ""))).join("") +

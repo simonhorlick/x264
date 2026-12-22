@@ -1,6 +1,6 @@
 // The level above the streams: all clips of a comparison, summed up and one by one, as HTML.
 import {
-  anchorOf, Clip, clipBdRate, clipTimeChange, differing, Encode, groupChange, groupShare, kbps, mean, Point, rateLabel, Results, sizeChange, sizeClass, spread, ssimDb,
+  anchorOf, Clip, clipBdRate, clipTimeChange, differing, Encode, groupChange, groupShare, isCut, kbps, mean, Point, rateLabel, Results, sizeChange, sizeClass, spread, ssimDb,
 } from "../src/clips.ts";
 import { diffOptions } from "../src/diff.ts";
 import { GROUPS } from "../src/summary.ts";
@@ -182,7 +182,7 @@ export function clipsPage(r: Results, v: ClipsView): string {
   const controls = (r.rates.length > 1 ? rateSwitch(r, v.rate) : "") + (sizes.length > 1 ? seg("Picture size", "size", [["", "All sizes"], ...sizes.map((s): [string, string] => [s, s])], v.size) : "");
   const skipped = r.skipped.length ? `<details class="blk"><summary><h4>${plural(r.skipped.length, "file")} left out</h4></summary><ul>${r.skipped.map((s) => `<li><code>${esc(s.name)}</code> ${esc(s.reason)}</li>`).join("")}</ul></details>` : "";
   return `<section class="intro"><h2>${plural(r.clips.length, "clip")}${two(r) ? ", A against B" : ""}</h2>${configs(r)}` +
-    `<p class="note">${lengths.length > 1 ? `${lengths[0]} to ${lengths.at(-1)}` : lengths[0] ?? 0} frames of each at ${r.rates.map((x) => rateLabel(r, x)).join(", ")}.</p></section>` +
+    `<p class="note">${lengths.length > 1 ? `${lengths[0]} to ${lengths.at(-1)}` : lengths[0] ?? 0} frames of each at ${r.rates.map((x) => rateLabel(r, x)).join(", ")}.${r.clips.some(isCut) ? " Some clips are longer: <code>--frames 0</code> encodes them whole." : ""}</p></section>` +
     `<div class="row controls">${controls}</div>` +
     (rows.length ? tiles(r, rows, at) + `<div class="pair">${where(r, rows, at)}${sizes.length > 1 && !v.size ? bySize(r, rows, at) : ""}</div>` + table(r, rows, v, at) : `<p class="note">No clip has been encoded at ${at} yet.</p>`) + skipped;
 }

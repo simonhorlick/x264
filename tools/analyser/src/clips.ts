@@ -39,7 +39,10 @@ export interface Clip {
   width: number;
   height: number;
   fps: number;
+  /** Encoded, from the first on. */
   frames: number;
+  /** In the clip; absent from older results. */
+  total?: number;
   /** The clip itself and how much of it was encoded, header included; null if it does not come with the results. */
   source: { path: string; bytes: number } | null;
   points: Point[];
@@ -64,6 +67,9 @@ export interface Results {
   clips: Clip[];
   skipped: { name: string; reason: string }[];
 }
+
+/** Whether only the beginning of a clip was encoded. */
+export const isCut = (c: Clip) => c.total !== undefined && c.total > c.frames;
 
 export const rateLabel = (r: Pick<Results, "mode">, v: number) => r.mode === "bitrate" ? `${v} kb/s` : `${r.mode.toUpperCase()} ${v}`;
 

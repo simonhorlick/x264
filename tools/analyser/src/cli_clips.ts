@@ -100,7 +100,7 @@ function inspect(path: string): Found {
     if (y.interlaced) throw new Error("interlaced");
     if (!n) throw new Error("holds no whole frame");
     return {
-      name: basename(path).replace(/\.y4m$/, ""), width: y.width, height: y.height, fps: y.fps, frames: n, source: { path, bytes: y.length(n) }, id: `${size} ${mtime?.getTime()} ${n}`,
+      name: basename(path).replace(/\.y4m$/, ""), width: y.width, height: y.height, fps: y.fps, frames: n, total: y.count, source: { path, bytes: y.length(n) }, id: `${size} ${mtime?.getTime()} ${n}`,
     };
   } finally {
     f.close();

@@ -413,6 +413,7 @@ async function clipsCase(name: string, optsB: string | null, check: (r: Results,
       if (Math.abs(own - e.psnr[0]) > near) bad.push(`${at}: PSNR ${own}, x264 says ${e.psnr[0]}`);
       if (p.b && Math.abs(groupChange(p).reduce((a, b) => a + b, 0) - sizeChange(p)) > 1e-6) bad.push(`${at}: the changes by kind do not add up`);
     }
+    for (const c of r.clips) if (c.total !== new Y4m(Deno.readFileSync(c.source!.path)).count) bad.push(`${c.name}: said to have ${c.total} frames`);
     check(r, bad);
     const html = clipsPage(r, firstView(r)), stray = /undefined|NaN|Infinity|\[object/.exec(html);
     if (stray) bad.push(`the page says ${stray[0]}`);

@@ -62,8 +62,8 @@ without it, and open the results:
     deno task web out
 
 Each clip is encoded at four CRFs (`--crf`, `--qp` or `--bitrate` for others),
-60 frames of it unless `--frames` says otherwise, with one thread so that the
-decisions do not depend on timing. Clips are the `.y4m` files and directories
+the first 60 frames of it unless `--frames` says otherwise (`--frames 0` is the
+whole clip), with one thread so that the decisions do not depend on timing. Clips are the `.y4m` files and directories
 named, or else those in `/mnt/pool/testclips`. What cannot be analysed is left
 out and listed with the reason. A run can be stopped and started again, or given
 more clips later: what is there and was made the same way is kept.
