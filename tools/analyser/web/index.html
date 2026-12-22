@@ -1,0 +1,81 @@
+<title>x264 Stream Analyser</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap">
+<style>/*STYLE*/</style>
+
+<div class="app">
+<header class="bar">
+  <h1>x264 Stream Analyser</h1>
+  <div class="files" id="files"></div>
+  <span class="spacer"></span>
+  <label class="btn" for="pick"><span id="add-label">Choose files</span></label>
+  <input type="file" id="pick" multiple class="off">
+</header>
+<p class="message" id="message" role="status" hidden></p>
+
+<main class="empty" id="empty">
+  <h2>Drop an H.264 stream here</h2>
+  <p>Every bit of it is charged to the macroblock and syntax element that spent it. The files stay on your computer.</p>
+  <dl>
+    <div><dt>.264</dt><dd>A raw stream, 8-bit 4:2:0, progressive, CABAC or CAVLC. Drop two encodes of the same clip to compare them.</dd></div>
+    <div><dt>.x264t</dt><dd>What x264 was thinking: lookahead costs, MB-tree, ratecontrol, and the modes it tried and turned down.<br><code>x264 --dump-trace out.x264t -o out.264 in.y4m</code></dd></div>
+    <div><dt>.y4m</dt><dd>The source, for errors against it.</dd></div>
+  </dl>
+  <button type="button" class="btn" id="example" hidden>Open the example</button>
+</main>
+
+<section class="panel tl" id="timeline" aria-label="Bits per frame" hidden>
+  <div class="row">
+    <h2>Bits per frame</h2>
+    <div class="legend" id="legend"></div>
+    <span class="spacer"></span>
+    <span class="seg" role="group" aria-label="Scale">
+      <button type="button" id="scale-bits">Bits</button><button type="button" id="scale-share">Share</button>
+    </span>
+    <span class="seg" role="group" aria-label="Order of frames">
+      <button type="button" id="order-shown">Display order</button><button type="button" id="order-coded">Coding order</button>
+    </span>
+    <label class="inline">Below <select id="track"></select></label>
+    <span class="seg" role="group" aria-label="Width of the timeline">
+      <button type="button" id="tl-out" aria-label="Narrower columns">−</button><button type="button" id="tl-in" aria-label="Wider columns">+</button><button type="button" id="tl-fit">Fit</button>
+    </span>
+  </div>
+  <div class="tl-wrap">
+    <div class="tl-scroll" id="tl"><div id="tl-space"><canvas id="tl-cv" role="img" aria-label="Bits per frame by kind. The frame panel lists the numbers."></canvas></div></div>
+    <div class="tip" id="tip" hidden></div>
+  </div>
+</section>
+
+<div class="work" id="work" hidden>
+  <section class="panel viewer" aria-label="Picture">
+    <div class="row">
+      <span class="nav"><button type="button" id="prev" aria-label="Previous frame">◀</button><label>Frame <input type="number" id="frame-no" min="0" value="0"></label><span id="frame-of"></span><button type="button" id="next" aria-label="Next frame">▶</button></span>
+      <span class="seg" role="group" aria-label="Stream shown" id="views">
+        <button type="button" id="view-0">A</button><button type="button" id="view-1">B</button><button type="button" id="view-2" title="B, with values as the change from A">B − A</button>
+      </span>
+      <label class="inline">Picture <select id="base"></select></label>
+      <label class="inline">Colour by <select id="layer"></select></label>
+      <label class="inline"><input type="checkbox" id="ov-part" checked> Partitions</label>
+      <label class="inline"><input type="checkbox" id="ov-type"> Types</label>
+      <label class="inline"><input type="checkbox" id="ov-mv" checked> Vectors</label>
+      <label class="inline" id="ov-diff-l"><input type="checkbox" id="ov-diff" checked> Differences</label>
+      <span class="spacer"></span>
+      <span class="seg" role="group" aria-label="Zoom">
+        <button type="button" id="zoom-out" aria-label="Zoom out">−</button><button type="button" id="zoom-in" aria-label="Zoom in">+</button><button type="button" id="zoom-fit">Fit</button>
+      </span>
+    </div>
+    <div class="stage" id="stage"><canvas id="cv" role="img" aria-label="Decoded frame with block overlays"></canvas></div>
+    <div class="foot"><span class="scale" id="scale"></span><span class="spacer"></span><span id="note" role="status"></span></div>
+    <details class="keys"><summary>Keyboard</summary>
+      <p><kbd>←</kbd> <kbd>→</kbd> frame · <kbd>Home</kbd> <kbd>End</kbd> first, last · <kbd>Shift</kbd> with arrows moves the pinned block · <kbd>Esc</kbd> unpins · <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd> zoom, fit · with two streams: <kbd>N</kbd> <kbd>Shift N</kbd> next, previous difference · <kbd>X</kbd> flips between A and B · <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> A, B, B − A</p>
+    </details>
+  </section>
+  <aside class="panel side">
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tab-block" aria-controls="panel">Block</button><button type="button" role="tab" id="tab-frame" aria-controls="panel">Frame</button><button type="button" role="tab" id="tab-stream" aria-controls="panel">Stream</button>
+    </div>
+    <div class="insp" id="panel" role="tabpanel"></div>
+  </aside>
+</div>
+</div>
+<!--SCRIPTS-->

@@ -5,7 +5,8 @@ import { Decoded } from "./stream.ts";
 export const GROUPS = ["mode", "intra", "ref", "mvd", "cbp_qp", "residual", "overhead"] as const;
 export type Group = typeof GROUPS[number];
 
-const GROUP_OF = new Uint8Array(K.N);
+/** Cost group of each ledger column, as an index into GROUPS. */
+export const GROUP_OF = new Uint8Array(K.N);
 for (const k of [K.INTRA_MODE, K.INTRA_CHROMA]) GROUP_OF[k] = 1;
 GROUP_OF[K.REF_IDX] = 2;
 GROUP_OF[K.MVD] = 3;
