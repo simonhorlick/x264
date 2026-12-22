@@ -184,7 +184,7 @@ function intraModes(pic: Pic, mb: number): string {
 }
 
 /** Transform blocks with something in them: label, position in `coef`, size, and scan order. */
-function transformBlocks(pic: Pic, mb: number, coef: Int16Array, cabac: boolean) {
+function transformBlocks(pic: Pic, mb: number, coef: Int16Array | Int32Array, cabac: boolean) {
   const out: { label: string; w: number; levels: number[] }[] = [], c = pic.cls[mb];
   const add = (label: string, base: number, n: number, w: number, place: (i: number) => number) => {
     const levels = new Array<number>(n).fill(0);
@@ -415,7 +415,7 @@ function costGrid(t: TraceSlicetype): string {
 
 // ---------- stream ----------
 
-const PROFILES: Record<number, string> = { 66: "Baseline", 77: "Main", 88: "Extended", 100: "High" };
+const PROFILES: Record<number, string> = { 66: "Baseline", 77: "Main", 88: "Extended", 100: "High", 110: "High 10" };
 
 export function streamPanel(sides: PanelSide[], firstDiff: string | null, totals: number[] | null, open: OpenState): string {
   const h: string[] = [], [a, b] = sides, ix = a.index;
@@ -425,7 +425,7 @@ export function streamPanel(sides: PanelSide[], firstDiff: string | null, totals
     return [
       ["Picture", `${i.width}×${i.height}`], ["Frames", int(i.pics.length)], ["Frame rate", i.fps ? num(i.fps[0] / i.fps[1], 3).replace(/\.?0+$/, "") : "–"],
       ["Size", bytes(i.size)], ["Bitrate", sec ? `${int(i.size * 8 / sec / 1000)} kb/s` : "–"],
-      ["Profile and level", `${PROFILES[i.profile] ?? i.profile} ${num(i.level / 10, 1)}`], ["Entropy coder", i.cabac ? "CABAC" : "CAVLC"], ["Reference frames", String(i.refs)],
+      ["Profile and level", `${PROFILES[i.profile] ?? i.profile} ${num(i.level / 10, 1)}`], ["Bit depth", String(i.bitDepth)], ["Entropy coder", i.cabac ? "CABAC" : "CAVLC"], ["Reference frames", String(i.refs)],
       ["Mean QP", done.length ? num(done.reduce((t, x) => t + x.qp, 0) / done.length, 2) : "–"],
       ...(y.length ? [["Mean luma PSNR", num(y.reduce((t, v) => t + v, 0) / y.length, 3)] as [string, string]] : []),
       ["Encoder trace", s.traceName ? esc(s.traceName) : "none"],

@@ -89,7 +89,7 @@ async function run(t: Task): Promise<Outcome> {
   }
   return {
     id: t.id, point: { rate: t.rate, a: encodes[0], b: encodes[1] ?? null, diff },
-    about: streams.map((s) => ({ version: s.x264 ? `core ${s.x264.core} ${s.x264.version}`.trim() : "unknown", settings: s.x264?.options ?? {} })),
+    about: streams.map((s) => ({ version: s.x264 ? `core ${s.x264.core} ${s.x264.version}`.trim() : "unknown", settings: { ...s.x264?.options, "bit depth": String(s.sps!.bitDepth) } })),
   };
 }
 

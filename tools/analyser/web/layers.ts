@@ -3,6 +3,7 @@ import { eachBlock, isIntra } from "../src/blocks.ts";
 import type { Pic } from "../src/pic.ts";
 import { groupBits, mbBits } from "../src/summary.ts";
 import type { MbAnalysis, Trace, TraceFrame } from "../src/trace.ts";
+import { errorScale } from "../src/y4m.ts";
 
 export interface Layer {
   key: string;
@@ -87,7 +88,7 @@ export const TRACE_LAYERS: Layer[] = [
   { key: "t.intra", label: "Lookahead intra cost", group: "Encoder trace", unit: "SATD", digits: 0, about: "Half-resolution cost of coding the block intra." },
   { key: "t.inter", label: "Lookahead cost", group: "Encoder trace", unit: "SATD", digits: 0, about: "Half-resolution cost of the block's best prediction." },
   { key: "t.margin", label: "Mode decision margin", group: "Encoder trace", unit: "%", digits: 1, about: "How much worse the runner-up mode scored. Near zero, the choice was a coin toss." },
-  { key: "t.ssd", label: "Coding error", group: "Encoder trace", unit: "MSE", digits: 1, about: "x264's own squared error against its source before deblocking, luma, per sample." },
+  { key: "t.ssd", label: "Coding error", group: "Encoder trace", unit: "MSE", digits: 1, about: "x264's own squared error against its source before deblocking, luma, per sample in steps of 8 bits." },
   { key: "t.est", label: "Size estimate error", group: "Encoder trace", unit: "bits", digits: 1, signed: true, about: "Bits x264 counted for the block while encoding, minus what it really cost." },
 ];
 
@@ -109,6 +110,7 @@ export function margin(a: MbAnalysis): number {
 /** Fill in the trace's layers for one frame, including any the user added with x264_trace_value. */
 export function traceLayers(t: Trace, f: TraceFrame, pic: Pic): { layer: Layer; values: Float32Array }[] {
   const n = pic.n, got = new Map<string, Float32Array>(TRACE_LAYERS.map((l) => [l.key, new Float32Array(n).fill(NaN)]));
+  const scale = errorScale(t.bitDepth) / 256;
   const set = (k: string, mb: number, v: number) => got.get(k)![mb] = v;
   for (let mb = 0; mb < n; mb++) {
     const look = t.lookMb(f, mb), an = t.analysisMb(f, mb);
@@ -117,7 +119,7 @@ export function traceLayers(t: Trace, f: TraceFrame, pic: Pic): { layer: Layer; 
       if (f.look!.keptAsRef) set("t.tree", mb, look.total - look.aq), set("t.propagate", mb, look.propagate);
       if (f.look!.hasCosts) set("t.intra", mb, look.intraCost), set("t.inter", mb, look.interCost);
     }
-    if (an) set("t.margin", mb, margin(an)), set("t.ssd", mb, an.ssd[0] / 256);
+    if (an) set("t.margin", mb, margin(an)), set("t.ssd", mb, an.ssd[0] * scale);
     set("t.est", mb, t.mbBits(f, mb) - mbBits(pic, mb));
   }
   const out = TRACE_LAYERS.map((layer) => ({ layer, values: got.get(layer.key)! })).filter((l) => l.values.some((v) => !Number.isNaN(v)));

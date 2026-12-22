@@ -1,4 +1,5 @@
 import { B_8x8, B_L0_L0, B_BI_BI, CLASS_NAMES, I_16x16, I_4x4, I_8x8, I_PCM, P_8x8, P_L0, Pic } from "./pic.ts";
+import { qpOffset } from "./params.ts";
 
 const FRAME_SIZE = 28, MB_SIZE = 168, LOOK_SIZE = 20, LOOK_MB_SIZE = 24, ANALYSIS_SIZE = 124, LAYER_NAME = 32;
 const X264_TYPES = ["auto", "IDR", "I", "P", "Bref", "B", "keyframe"];
@@ -133,7 +134,11 @@ export interface LookMb {
   mv: [number, number][];
 }
 
-/** Reader for the sidecar written by x264 --dump-trace. */
+/**
+ * Reader for the sidecar written by x264 --dump-trace. x264 counts QPs from 0 at any depth where the
+ * stream counts them from -qpOffset, and does not say which depth it is, so it has to be given.
+ * QPs come out on the scale of the stream; costs and errors stay in units of the samples.
+ */
 export class Trace {
   readonly mbW: number;
   readonly mbH: number;
@@ -142,7 +147,10 @@ export class Trace {
   readonly frames: TraceFrame[] = [];
   private readonly v: DataView;
 
-  constructor(readonly data: Uint8Array) {
+  private readonly qpOff: number;
+
+  constructor(readonly data: Uint8Array, readonly bitDepth: number) {
+    const off = this.qpOff = qpOffset(bitDepth);
     const v = this.v = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const magic = new TextDecoder().decode(data.subarray(0, 7));
     if (magic !== "X264TRC") throw new Error("not an x264 trace file");
@@ -165,8 +173,8 @@ export class Trace {
           refIdc: data[body + 13],
           idr: !!data[body + 14],
           size: v.getInt32(body + 16, true),
-          qpAvg: v.getFloat32(body + 20, true),
-          qpAvgRc: v.getFloat32(body + 24, true),
+          qpAvg: v.getFloat32(body + 20, true) - off,
+          qpAvgRc: v.getFloat32(body + 24, true) - off,
           mbOffset: body + FRAME_SIZE,
           look: null,
           analysisOffset: 0,
@@ -191,7 +199,7 @@ export class Trace {
         } else if (tag === "ANLS") f.analysisOffset = body;
         else if (tag === "RATE") {
           f.rate = {
-            abr: !!data[body + 4], twoPass: !!data[body + 5], vbv: !!data[body + 6], qp: float(8), qpNoVbv: float(12),
+            abr: !!data[body + 4], twoPass: !!data[body + 5], vbv: !!data[body + 6], qp: float(8) - off, qpNoVbv: float(12) - off,
             rateFactor: float(16), crfAvg: float(20), blurredComplexity: float(24), rceq: float(28), satd: int(32),
             bufferSize: float(36), bufferRate: float(40), bufferBefore: float(44), bufferAfter: float(48),
             sizePlanned: float(52), sizeMaximum: float(56), sizeEstimated: float(60),
@@ -271,7 +279,7 @@ export class Trace {
       if (cls === P_8x8 || cls === B_8x8) {
         for (let i = 0; i < 4; i++) if (pic.sub[mb * 4 + i] !== d[o + 2 + i]) bad(mb, `sub-partition ${i}`, pic.sub[mb * 4 + i], d[o + 2 + i]);
       }
-      if (pic.qp[mb] !== d[o + 6]) bad(mb, "qp", pic.qp[mb], d[o + 6]);
+      if (pic.qp[mb] !== d[o + 6] - this.qpOff) bad(mb, "qp", pic.qp[mb], d[o + 6] - this.qpOff);
       if (pic.cbp[mb] !== d[o + 7]) bad(mb, "cbp", pic.cbp[mb], d[o + 7]);
       if ((cls === I_8x8 || (pic.cbp[mb] & 15)) && cls !== I_PCM && pic.t8[mb] !== d[o + 8]) bad(mb, "transform8x8", pic.t8[mb], d[o + 8]);
       if (cls === I_16x16 && pic.i16Mode[mb] !== d[o + 9]) bad(mb, "intra16x16 mode", pic.i16Mode[mb], d[o + 9]);

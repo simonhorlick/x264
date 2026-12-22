@@ -1,9 +1,9 @@
 import { BitReader } from "./bitreader.ts";
 import { Cabac, CABAC_SEGMENT_OVERHEAD } from "./cabac.ts";
-import { Pps, Sps } from "./params.ts";
+import { Pps, qpOffset, Sps } from "./params.ts";
 import {
   B_8x8, B_DIRECT, B_L0_L0, B_SKIP, COEF_CHROMA_AC, COEF_CHROMA_DC, COEF_LUMA_DC, COEF_PER_MB, D_16x16, D_16x8,
-  D_8x16, D_8x8, D_DIRECT_8x8, I_16x16, I_4x4, I_8x8, I_PCM, K, P_8x8, P_L0, P_SKIP, Pic, SyntaxElement,
+  D_8x16, D_8x8, D_DIRECT_8x8, I_16x16, I_4x4, I_8x8, I_PCM, K, newSamples, P_8x8, P_L0, P_SKIP, Pic, SyntaxElement,
 } from "./pic.ts";
 import { SLICE_B, SLICE_I, SLICE_P, SliceHeader } from "./slice.ts";
 import {
@@ -110,6 +110,8 @@ export class SliceData {
   private C = -1;
   private D = -1;
   private qp: number;
+  /** Lowest QP, negated. */
+  private readonly qpOff: number;
   private lastDqp = 0;
   private curCbf = 0;
   private curIntra = false;
@@ -141,8 +143,12 @@ export class SliceData {
     this.r = r;
     this.st = ctx.hdr.type;
     this.qp = ctx.hdr.qp;
+    this.qpOff = qpOffset(ctx.sps.bitDepth);
     this.c = ctx.pps.cabac ? new Cabac() : null;
-    if (ctx.pic.coef === null && (ctx.detail || ctx.coefs)) ctx.pic.coef = new Int16Array(ctx.pic.n * COEF_PER_MB);
+    if (ctx.pic.coef === null && (ctx.detail || ctx.coefs)) {
+      const n = ctx.pic.n * COEF_PER_MB;
+      ctx.pic.coef = ctx.sps.bitDepth > 8 ? new Int32Array(n) : new Int16Array(n);
+    }
   }
 
   // ---- accounting ----------------------------------------------------------
@@ -403,7 +409,7 @@ export class SliceData {
       } else dqp = r.se();
       this.charge(K.QP_DELTA, "mb_qp_delta", dqp);
       this.lastDqp = dqp;
-      this.qp = (this.qp + dqp + 52) % 52;
+      this.qp = (this.qp + dqp + 52 + 2 * this.qpOff) % (52 + this.qpOff) - this.qpOff;
       pic.qp[mb] = this.qp;
       this.residual(i16, cbp, t8);
       this.at = "";
@@ -468,16 +474,18 @@ export class SliceData {
     // With CABAC the arithmetic segment ended inside mb_type.
     const p0 = r.pos;
     while (!r.aligned) r.bit();
-    (pic.pcm ??= new Map()).set(mb, r.buf.slice(r.pos >> 3, (r.pos >> 3) + 384));
+    const depth = this.ctx.sps.bitDepth, s = newSamples(384, depth);
+    for (let i = 0; i < 384; i++) s[i] = r.bits(depth);
+    (pic.pcm ??= new Map()).set(mb, s);
     pic.nz[mb] = 0xffff;
-    r.pos += 384 * 8;
     if (c) {
       c.cost += CABAC_SEGMENT_OVERHEAD + (r.pos - p0);
       c.start(r);
     }
     this.charge(K.PCM, "pcm_samples", 384);
     pic.cls[mb] = I_PCM;
-    pic.qp[mb] = 0;
+    // Where the standard has 0 for the loop filter, x264, ffmpeg and the reference decoder use the lowest QP.
+    pic.qp[mb] = -this.qpOff;
     pic.cbp[mb] = 0x2f;
     this.curCbf = 0x7ffffff;
     pic.nnz.fill(16, mb * 24, mb * 24 + 24);

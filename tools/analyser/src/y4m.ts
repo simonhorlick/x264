@@ -1,3 +1,4 @@
+import type { Samples } from "./pic.ts";
 import { Planes } from "./recon.ts";
 
 /** Random access to a file, so that a large clip need not be held in memory. */
@@ -6,11 +7,27 @@ export interface ByteSource {
   read(offset: number, length: number): Uint8Array;
 }
 
-/** The source clip, for comparing against. 8-bit 4:2:0 y4m only. */
+/** Reduces a plane to `depth` bits with x264's error diffusion (dither_plane in filters/video/depth.c). */
+function dither(src: Samples, from: number, depth: number, w: number, h: number): Samples {
+  const out = new Uint16Array(w * h), errors = new Int16Array(w + 1), low = 16 - depth, half = 1 << (low + 1), max = (1 << depth) - 1;
+  for (let y = 0, i = 0; y < h; y++) {
+    for (let x = 0, err = 0; x < w; x++, i++) {
+      const s = src[i] << (16 - from);
+      err = err * 2 + errors[x] + errors[x + 1];
+      const d = Math.max(0, Math.min(max, (s * 4 + err + half) >> (low + 2)));
+      out[i] = d, errors[x] = err = s - (d << low);
+    }
+  }
+  return out;
+}
+
+/** The source clip, for comparing against. 4:2:0 y4m only. */
 export class Y4m {
   readonly width: number;
   readonly height: number;
   readonly count: number;
+  /** Bits per sample. */
+  readonly depth: number;
   /** Frames per second, 25 if the file does not say. */
   readonly fps: number;
   readonly interlaced: boolean;
@@ -27,7 +44,9 @@ export class Y4m {
     if (!head.startsWith("YUV4MPEG2 ")) throw new Error("not a y4m file");
     const tag = (c: string) => head.split(" ").slice(1).find((t) => t[0] === c)?.slice(1);
     const csp = tag("C") ?? "420";
-    if (!/^420(jpeg|mpeg2|paldv)?$/.test(csp)) throw new Error(`y4m colour space ${csp} is not 8-bit 4:2:0`);
+    const kind = /^420(?:jpeg|mpeg2|paldv|p(\d+))?$/.exec(csp);
+    this.depth = Number(kind?.[1] ?? 8);
+    if (!kind || this.depth < 8 || this.depth > 16) throw new Error(`y4m colour space ${csp} is not 4:2:0`);
     this.width = Number(tag("W")), this.height = Number(tag("H"));
     if (!(this.width > 0 && this.height > 0)) throw new Error("y4m header has no frame size");
     const [num, den] = (tag("F") ?? "").split(":").map(Number);
@@ -36,7 +55,7 @@ export class Y4m {
     this.head = end + 1;
     this.start = top.indexOf(10, this.head) + 1;
     const cw = (this.width + 1) >> 1, ch = (this.height + 1) >> 1;
-    this.stride = this.start - this.head + this.width * this.height + 2 * cw * ch;
+    this.stride = this.start - this.head + (this.width * this.height + 2 * cw * ch) * (this.depth > 8 ? 2 : 1);
     // Frame headers may carry parameters, but nothing writes them, so all are as long as the first.
     this.count = Math.floor((this.src.size - this.head) / this.stride);
   }
@@ -46,18 +65,26 @@ export class Y4m {
     return this.head + Math.min(frames, this.count) * this.stride;
   }
 
-  /** A frame padded to whole macroblocks by repeating its last row and column, as x264 pads its input. */
-  frame(i: number): Planes | null {
+  /**
+   * A frame as x264 encodes it at `depth` bits: converted to them, and padded to whole macroblocks by
+   * repeating its last row and column.
+   */
+  frame(i: number, depth: number): Planes | null {
     if (i < 0 || i >= this.count) return null;
-    const p = new Planes((this.width + 15) & ~15, (this.height + 15) & ~15);
+    const p = new Planes((this.width + 15) & ~15, (this.height + 15) & ~15, depth);
     const cw = (this.width + 1) >> 1, ch = (this.height + 1) >> 1;
-    const data = this.src.read(this.start + i * this.stride, this.width * this.height + 2 * cw * ch);
+    const raw = this.src.read(this.start + i * this.stride, this.stride - this.start + this.head);
+    // Words must be aligned, which the copy is.
+    const data = this.depth > 8 ? new Uint16Array(raw.slice().buffer) : raw;
     let o = 0;
-    const plane = (dst: Uint8Array, stride: number, w: number, h: number) => {
+    const plane = (dst: Samples, stride: number, w: number, h: number) => {
+      let from: Samples = data.subarray(o, o + w * h);
+      if (this.depth > depth) from = dither(from, this.depth, depth, w, h);
+      else if (this.depth < depth) from = Uint16Array.from(from, (v) => v << (depth - this.depth));
       for (let y = 0; y < dst.length / stride; y++) {
-        const src = o + Math.min(y, h - 1) * w;
-        dst.set(data.subarray(src, src + w), y * stride);
-        dst.fill(data[src + w - 1], y * stride + w, (y + 1) * stride);
+        const src = Math.min(y, h - 1) * w;
+        dst.set(from.subarray(src, src + w), y * stride);
+        dst.fill(from[src + w - 1], y * stride + w, (y + 1) * stride);
       }
       o += w * h;
     };
@@ -81,13 +108,16 @@ export function mbSsd(a: Planes, b: Planes, mb: number): [number, number] {
   return [luma, chroma];
 }
 
-/** Peak signal to noise ratio from a sum of squared errors over `n` samples. */
-export const psnr = (ssd: number, n: number) => ssd ? 10 * Math.log10(255 * 255 * n / ssd) : Infinity;
+/** Peak signal to noise ratio from a sum of squared errors over `n` samples of `depth` bits. */
+export const psnr = (ssd: number, n: number, depth: number) => ssd ? 10 * Math.log10(((1 << depth) - 1) ** 2 * n / ssd) : Infinity;
+
+/** What to multiply a squared error by to have it in steps of 8 bits, so that it means the same at any depth. */
+export const errorScale = (depth: number) => 1 / 4 ** (depth - 8);
 
 /** Squared error over the visible part of a picture: luma, and both chroma planes. */
 export function frameSsd(a: Planes, b: Planes, sps: { width: number; height: number; crop: number[] }): [number, number] {
   const out: [number, number] = [0, 0];
-  const plane = (p: Uint8Array, q: Uint8Array, stride: number, x0: number, y0: number, w: number, h: number) => {
+  const plane = (p: Samples, q: Samples, stride: number, x0: number, y0: number, w: number, h: number) => {
     let s = 0;
     for (let y = y0; y < y0 + h; y++) for (let i = y * stride + x0, e = i + w; i < e; i++) s += (p[i] - q[i]) ** 2;
     return s;

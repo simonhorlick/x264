@@ -7,8 +7,8 @@ when it made each decision.
 
 There is a web page to explore streams with, and a command line for scripts.
 
-Scope: progressive 8-bit 4:2:0, CABAC and CAVLC. Anything else is refused with
-the reason.
+Scope: progressive 4:2:0 at 8 or 10 bits, CABAC and CAVLC. Anything else is
+refused with the reason.
 
 ## The page
 
@@ -36,6 +36,20 @@ Blocks are compared by what was decided, not how it was coded: a reference is
 the frame it shows and not its index, so CABAC and CAVLC streams can be compared.
 A block that differs only in a vector it inherits from its neighbours is
 listed apart, as a consequence and not a decision.
+
+### 10-bit streams
+
+A stream made with `--output-depth 10` works like any other, and can be compared
+with an 8-bit one: `--b "--output-depth 10"` does that over many clips.
+
+- QPs are the stream's, from -12 to 51, so that a QP means the same step at any
+  depth. x264's `--qp` counts from 0 at any depth: at 10 bits, `--qp 38` shows as
+  26. `--crf` is on the stream's scale.
+- Errors and differences between pictures are shown in steps of 8 bits. The costs
+  and errors in the details of a decision are x264's own numbers, in steps of the
+  stream's depth, so do not compare those between depths.
+- The source can have more or fewer bits than the stream. It is converted the way
+  x264 does it, dithering included, so PSNR is against what x264 encoded.
 
 ## Many clips
 
@@ -67,8 +81,10 @@ default. To judge a change by them, also run it with `--tune psnr` or
 
 Every clip counts the same in the means. BD-rate is the change in bits at equal
 quality, from curves through all rates (piecewise cubic, as usual). PSNR and SSIM
-are x264's own means over the frames. Take the times as rough, since clips are
-encoded side by side with tracing on.
+are x264's own means over the frames. x264 measures B-frames that nothing refers
+to before deblocking, so for those the page of a clip, which measures what a
+decoder shows, can differ by a few hundredths of a dB. Take the times as rough,
+since clips are encoded side by side with tracing on.
 
 Traces are most of what is stored: about 200 MB for 60 frames of a 1080p clip
 with two configurations at four rates. `--no-trace` leaves them out.
@@ -150,7 +166,8 @@ the source must equal x264's. MB-tree offsets must follow from the traced costs,
 and the stream must be byte-identical with and without tracing. Comparison is
 checked on streams that decide the same with different entropy coders, and
 against the trace of one stream for a pair that does not. A run over two clips
-is checked against the streams it wrote.
+is checked against the streams it wrote. All of this is done at 8 and at 10 bits,
+from sources of either depth.
 
 Set `FFMPEG` to use a particular ffmpeg. Of the page only the overview's
-content is tested.
+content is tested, and that the bundler accepts it.

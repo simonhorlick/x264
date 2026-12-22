@@ -1,30 +1,28 @@
 // Turns parsed pictures into samples: prediction, inverse transform, deblocking.
-import { FLAT_SCALING, Pps, Sps, ZIGZAG_4x4, ZIGZAG_8x8 } from "./params.ts";
-import { COEF_CHROMA_AC, COEF_CHROMA_DC, COEF_LUMA_DC, COEF_PER_MB, I_16x16, I_4x4, I_8x8, I_PCM, Pic } from "./pic.ts";
+import { FLAT_SCALING, Pps, qpOffset, Sps, ZIGZAG_4x4, ZIGZAG_8x8 } from "./params.ts";
+import { COEF_CHROMA_AC, COEF_CHROMA_DC, COEF_LUMA_DC, COEF_PER_MB, I_16x16, I_4x4, I_8x8, I_PCM, newSamples, Pic, Samples } from "./pic.ts";
 import { SLICE_B, SliceHeader } from "./slice.ts";
 import type { Decoded, SliceInfo, Stream } from "./stream.ts";
 
 /** 4:2:0 samples covering whole macroblocks. Chroma strides are half the luma stride. */
 export class Planes {
-  readonly y: Uint8Array;
-  readonly u: Uint8Array;
-  readonly v: Uint8Array;
-  readonly h: number;
-  constructor(readonly w: number, h: number) {
-    this.h = h;
-    this.y = new Uint8Array(w * h);
-    this.u = new Uint8Array(w * h / 4);
-    this.v = new Uint8Array(w * h / 4);
+  readonly y: Samples;
+  readonly u: Samples;
+  readonly v: Samples;
+  constructor(readonly w: number, readonly h: number, readonly depth = 8) {
+    this.y = newSamples(w * h, depth);
+    this.u = newSamples(w * h / 4, depth);
+    this.v = newSamples(w * h / 4, depth);
   }
   copy(): Planes {
-    const p = new Planes(this.w, this.h);
+    const p = new Planes(this.w, this.h, this.depth);
     p.y.set(this.y), p.u.set(this.u), p.v.set(this.v);
     return p;
   }
   /** The visible part of the picture as packed planar 4:2:0. */
-  cropped(sps: Sps): Uint8Array {
+  cropped(sps: Sps): Samples {
     const { width: w, height: h } = sps, x0 = sps.crop[0] * 2, y0 = sps.crop[2] * 2;
-    const out = new Uint8Array(w * h * 3 / 2);
+    const out = newSamples(w * h * 3 / 2, this.depth);
     let o = 0;
     for (let y = 0; y < h; y++, o += w) out.set(this.y.subarray((y0 + y) * this.w + x0, (y0 + y) * this.w + x0 + w), o);
     for (const p of [this.u, this.v]) {
@@ -46,10 +44,11 @@ export interface Recon {
   pre: Planes | null;
 }
 
-const CLIP = new Uint8Array(4096);
+/** Clipping of interpolated samples by table, which has room for the overshoot of the filters at 10 bits. */
 const CLIP0 = 1536;
-for (let i = 0; i < 4096; i++) CLIP[i] = Math.max(0, Math.min(255, i - CLIP0));
-const clip255 = (v: number) => v < 0 ? 0 : v > 255 ? 255 : v;
+const clipTable = (max: number) => Uint16Array.from({ length: 4096 }, (_, i) => Math.max(0, Math.min(max, i - CLIP0)));
+const CLIP_8 = clipTable(255), CLIP_10 = clipTable(1023);
+const clip = (v: number, max: number) => v < 0 ? 0 : v > max ? max : v;
 
 const NORM_4x4 = [[10, 16, 13], [11, 18, 14], [13, 20, 16], [14, 23, 18], [16, 25, 20], [18, 29, 23]];
 const NORM_8x8 = [[20, 18, 32, 19, 25, 24], [22, 19, 35, 21, 28, 26], [26, 23, 42, 24, 33, 31], [28, 25, 45, 26, 35, 33],
@@ -83,8 +82,9 @@ function scalesFor(sps: Sps, pps: Pps) {
 }
 
 const CHROMA_QP = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39];
-export function chromaQp(qp: number, offset: number): number {
-  const q = Math.max(0, Math.min(51, qp + offset));
+/** Chroma QP that goes with a luma QP, `low` being the lowest there is. */
+export function chromaQp(qp: number, offset: number, low = 0): number {
+  const q = Math.max(low, Math.min(51, qp + offset));
   return q < 30 ? q : CHROMA_QP[q - 30];
 }
 
@@ -123,18 +123,30 @@ class PictureRecon {
   private readonly blk = new Int32Array(64);
   private readonly dc = new Int32Array(16);
   private readonly edge = new Int32Array(33);
-  private readonly tmp = new Uint8Array(24 * 24);
+  private readonly tmp: Samples;
   private readonly mid = new Int32Array(24 * 24);
-  private readonly a = new Uint8Array(256);
-  private readonly b = new Uint8Array(256);
-  private readonly aux = new Uint8Array(256);
+  private readonly a: Samples;
+  private readonly b: Samples;
+  private readonly aux: Samples;
+  /** Added to a QP to get the one that scales coefficients, which starts at 0. */
+  private readonly qpOff: number;
+  /** Largest sample, and the middle of the range. */
+  private readonly max: number;
+  private readonly grey: number;
+  private readonly clip: Uint16Array;
   private mb = 0;
 
   constructor(private readonly pic: Pic, private readonly dec: Decoded, private readonly out: Planes, stream: Stream,
     refOf: (id: number) => Planes | null, keepPred: boolean) {
     this.W = pic.mbW;
     this.S = pic.mbW * 16;
-    this.pred = keepPred ? new Planes(out.w, out.h) : null;
+    this.pred = keepPred ? new Planes(out.w, out.h, out.depth) : null;
+    this.tmp = newSamples(24 * 24, out.depth);
+    this.a = newSamples(256, out.depth), this.b = newSamples(256, out.depth), this.aux = newSamples(256, out.depth);
+    this.qpOff = qpOffset(out.depth);
+    // Without "this", the bundler takes "<out" for the start of a type parameter.
+    this.max = (1 << this.out.depth) - 1, this.grey = 1 << (this.out.depth - 1);
+    this.clip = out.depth > 8 ? CLIP_10 : CLIP_8;
     this.slices = dec.info.slices.map((s) => ({
       hdr: s.hdr,
       pps: s.pps,
@@ -191,9 +203,11 @@ class PictureRecon {
 
   // ---- residual ------------------------------------------------------------
 
+  // QPs here count from 0 at any depth.
+
   /** Dequantise and add one 4x4 block. A DC computed elsewhere is passed in `dc`. */
-  private add4x4(plane: Uint8Array, stride: number, o: number, co: number, scale: Int32Array, qp: number, first: number, dc: number) {
-    const c = this.pic.coef!, d = this.blk, q = (qp / 6) | 0;
+  private add4x4(plane: Samples, stride: number, o: number, co: number, scale: Int32Array, qp: number, first: number, dc: number) {
+    const c = this.pic.coef!, d = this.blk, q = (qp / 6) | 0, max = this.max;
     d.fill(0, 0, 16);
     if (first) d[0] = dc;
     for (let i = first; i < 16; i++) {
@@ -209,15 +223,15 @@ class PictureRecon {
     for (let i = 0; i < 4; i++) {
       const e = d[i] + d[i + 8], f = d[i] - d[i + 8], g = (d[i + 4] >> 1) - d[i + 12], h = d[i + 4] + (d[i + 12] >> 1);
       const p = o + i;
-      plane[p] = clip255(plane[p] + ((e + h + 32) >> 6));
-      plane[p + stride] = clip255(plane[p + stride] + ((f + g + 32) >> 6));
-      plane[p + stride * 2] = clip255(plane[p + stride * 2] + ((f - g + 32) >> 6));
-      plane[p + stride * 3] = clip255(plane[p + stride * 3] + ((e - h + 32) >> 6));
+      plane[p] = clip(plane[p] + ((e + h + 32) >> 6), max);
+      plane[p + stride] = clip(plane[p + stride] + ((f + g + 32) >> 6), max);
+      plane[p + stride * 2] = clip(plane[p + stride * 2] + ((f - g + 32) >> 6), max);
+      plane[p + stride * 3] = clip(plane[p + stride * 3] + ((e - h + 32) >> 6), max);
     }
   }
 
   private add8x8(o: number, co: number, scale: Int32Array, qp: number, cavlc: boolean) {
-    const c = this.pic.coef!, d = this.blk, q = (qp / 6) | 0, plane = this.out.y, S = this.S;
+    const c = this.pic.coef!, d = this.blk, q = (qp / 6) | 0, plane = this.out.y, S = this.S, max = this.max;
     d.fill(0);
     for (let i = 0; i < 64; i++) {
       const v = c[co + i];
@@ -229,7 +243,7 @@ class PictureRecon {
     for (let i = 0; i < 64; i += 8) idct8(d, i, 1);
     for (let i = 0; i < 8; i++) {
       idct8(d, i, 8);
-      for (let y = 0; y < 8; y++) plane[o + y * S + i] = clip255(plane[o + y * S + i] + ((d[y * 8 + i] + 32) >> 6));
+      for (let y = 0; y < 8; y++) plane[o + y * S + i] = clip(plane[o + y * S + i] + ((d[y * 8 + i] + 32) >> 6), max);
     }
   }
 
@@ -241,7 +255,7 @@ class PictureRecon {
   private addLuma(t8: boolean, list: number) {
     const { pic, mb } = this;
     if (!(pic.cbp[mb] & 15)) return;
-    const st = this.slice(), qp = pic.qp[mb], o = this.lumaOrigin(), co = mb * COEF_PER_MB;
+    const st = this.slice(), qp = pic.qp[mb] + this.qpOff, o = this.lumaOrigin(), co = mb * COEF_PER_MB;
     for (let b8 = 0; b8 < 4; b8++) {
       if (!((pic.cbp[mb] >> b8) & 1)) continue;
       if (t8) {
@@ -263,7 +277,7 @@ class PictureRecon {
     const c = pic.coef!, co = mb * COEF_PER_MB;
     for (let p = 0; p < 2; p++) {
       const plane = p ? this.out.v : this.out.u;
-      const qp = chromaQp(pic.qp[mb], p ? st.pps.secondChromaQpOffset : st.pps.chromaQpOffset);
+      const qp = chromaQp(pic.qp[mb], p ? st.pps.secondChromaQpOffset : st.pps.chromaQpOffset, -this.qpOff) + this.qpOff;
       const scale = st.scales[list + 1 + p][qp % 6], q = (qp / 6) | 0, d = co + COEF_CHROMA_DC + p * 4;
       const c0 = c[d], c1 = c[d + 1], c2 = c[d + 2], c3 = c[d + 3];
       const dc = [c0 + c1 + c2 + c3, c0 - c1 + c2 - c3, c0 + c1 - c2 - c3, c0 - c1 - c2 + c3];
@@ -289,9 +303,9 @@ class PictureRecon {
     const x = mb % W, y = (mb / W) | 0, o = this.lumaOrigin();
     const A = this.usable(mb - 1, x > 0), B = this.usable(mb - W, y > 0);
     const C = this.usable(mb - W + 1, y > 0 && x < W - 1), D = this.usable(mb - W - 1, y > 0 && x > 0);
-    const st = this.slice(), qp = pic.qp[mb], co = mb * COEF_PER_MB, plane = this.out.y;
+    const st = this.slice(), qp = pic.qp[mb] + this.qpOff, co = mb * COEF_PER_MB, plane = this.out.y;
     if (cls === I_16x16) {
-      predSquare(plane, S, o, 16, pic.i16Mode[mb] === 2 ? DC : pic.i16Mode[mb] === 0 ? V : pic.i16Mode[mb] === 1 ? H : PLANE, A, B);
+      predSquare(plane, S, o, 16, pic.i16Mode[mb] === 2 ? DC : pic.i16Mode[mb] === 0 ? V : pic.i16Mode[mb] === 1 ? H : PLANE, A, B, this.max);
       this.keepPred(true, false);
       const scale = st.scales[0][qp % 6], dc = this.dc, c = pic.coef!, q = (qp / 6) | 0;
       for (let i = 0; i < 16; i++) dc[ZIGZAG_4x4[i]] = c[co + COEF_LUMA_DC + i];
@@ -306,7 +320,7 @@ class PictureRecon {
       for (let b8 = 0; b8 < 4; b8++) {
         const bx = b8 & 1, by = b8 >> 1, p = o + bx * 8 + by * 8 * S;
         this.edges8(p, bx ? true : A, by ? true : B, b8 === 0 ? B : b8 === 1 ? C : b8 === 2, b8 === 0 ? D : b8 === 1 ? B : b8 === 2 ? A : true);
-        predDirectional(plane, S, p, 8, pic.ipred[mb * 16 + by * 8 + bx * 2], this.edge, bx ? true : A, by ? true : B);
+        predDirectional(plane, S, p, 8, pic.ipred[mb * 16 + by * 8 + bx * 2], this.edge, bx ? true : A, by ? true : B, this.grey);
         if (this.pred) copyBlock(plane, this.pred.y, S, x * 16 + bx * 8, y * 16 + by * 8, 8);
         if ((pic.cbp[mb] >> b8) & 1) this.add8x8(p, co + b8 * 64, st.scales[6][qp % 6], qp, !st.pps.cabac);
       }
@@ -317,15 +331,15 @@ class PictureRecon {
         const tr = by === 0 ? (bx === 3 ? C : B) : !((NO_TOP_RIGHT >> i) & 1);
         const tl = bx && by ? true : by ? A : bx ? B : D;
         this.edges4(p, left, top, tr, tl);
-        predDirectional(plane, S, p, 4, pic.ipred[mb * 16 + by * 4 + bx], this.edge, left, top);
+        predDirectional(plane, S, p, 4, pic.ipred[mb * 16 + by * 4 + bx], this.edge, left, top, this.grey);
         if (this.pred) copyBlock(plane, this.pred.y, S, x * 16 + bx * 4, y * 16 + by * 4, 4);
         if ((pic.cbf[mb] >> (by * 4 + bx)) & 1) this.add4x4(plane, S, p, co + i * 16, st.scales[0][qp % 6], qp, 0, 0);
       }
     }
     const CS = S / 2, oc = y * 8 * CS + x * 8, m = pic.chromaMode[mb];
     for (const c of [this.out.u, this.out.v]) {
-      if (m === 0) predChromaDc(c, CS, oc, A, B);
-      else predSquare(c, CS, oc, 8, m === 1 ? H : m === 2 ? V : PLANE, A, B);
+      if (m === 0) predChromaDc(c, CS, oc, A, B, this.grey);
+      else predSquare(c, CS, oc, 8, m === 1 ? H : m === 2 ? V : PLANE, A, B, this.max);
     }
     this.keepPred(false, true);
   }
@@ -395,13 +409,15 @@ class PictureRecon {
     const { pic, mb, W, S } = this, st = this.slice();
     const b8 = (by >> 1) * 2 + (bx >> 1), r0 = pic.ref[mb * 8 + b8], r1 = pic.ref[mb * 8 + 4 + b8];
     const px = (mb % W) * 16 + bx * 4, py = ((mb / W) | 0) * 16 + by * 4;
-    const m0 = mb * 64 + (by * 4 + bx) * 2, mv = pic.mv, w = st.hdr.weights;
+    const m0 = mb * 64 + (by * 4 + bx) * 2, mv = pic.mv, w = st.hdr.weights, max = this.max;
+    // Weighting offsets are coded in units of 8 bits.
+    const up = this.out.depth - 8;
     const f0 = r0 >= 0 ? st.refs[0][r0] : null, f1 = r1 >= 0 ? st.refs[1][r1] : null;
     for (let p = 0; p < 3; p++) {
       const c = p > 0, size = c ? n * 2 : n * 4, stride = c ? S / 2 : S, x = c ? px >> 1 : px, y = c ? py >> 1 : py;
       const h = c ? this.out.h / 2 : this.out.h;
-      const get = (f: Planes | null, m: number, dst: Uint8Array) => {
-        if (!f) return void dst.fill(128);
+      const get = (f: Planes | null, m: number, dst: Samples) => {
+        if (!f) return void dst.fill(this.grey);
         const s = p === 0 ? f.y : p === 1 ? f.u : f.v;
         if (c) this.chroma(s, stride, h, x, y, mv[m], mv[m + 1], size, dst);
         else this.luma(s, stride, h, x, y, mv[m], mv[m + 1], size, dst);
@@ -415,20 +431,20 @@ class PictureRecon {
         if (w) {
           const e0 = w.w[0][r0], e1 = w.w[1][r1], d = 1 << denom;
           const w0 = e0 ? e0[p * 2] : d, w1 = e1 ? e1[p * 2] : d;
-          const off = ((e0 ? e0[p * 2 + 1] : 0) + (e1 ? e1[p * 2 + 1] : 0) + 1) >> 1;
-          for (let i = 0; i < len; i++) a[i] = clip255(((a[i] * w0 + b[i] * w1 + d) >> (denom + 1)) + off);
+          const off = (((e0 ? e0[p * 2 + 1] : 0) << up) + ((e1 ? e1[p * 2 + 1] : 0) << up) + 1) >> 1;
+          for (let i = 0; i < len; i++) a[i] = clip(((a[i] * w0 + b[i] * w1 + d) >> (denom + 1)) + off, max);
         } else {
           const w1 = st.implicit ? st.implicit[r0 * 32 + r1] : 32, w0 = 64 - w1;
           if (w1 === 32) for (let i = 0; i < len; i++) a[i] = (a[i] + b[i] + 1) >> 1;
-          else for (let i = 0; i < len; i++) a[i] = clip255((a[i] * w0 + b[i] * w1 + 32) >> 6);
+          else for (let i = 0; i < len; i++) a[i] = clip((a[i] * w0 + b[i] * w1 + 32) >> 6, max);
         }
       } else {
         const l = r0 >= 0 ? 0 : 1, a = this.a;
         get(l ? f1 : f0, m0 + l * 32, a);
         const e = w ? w.w[l][l ? r1 : r0] : null;
         if (e) {
-          const wt = e[p * 2], off = e[p * 2 + 1], round = denom ? 1 << (denom - 1) : 0;
-          for (let i = 0; i < len; i++) a[i] = clip255(((a[i] * wt + round) >> denom) + off);
+          const wt = e[p * 2], off = e[p * 2 + 1] << up, round = denom ? 1 << (denom - 1) : 0;
+          for (let i = 0; i < len; i++) a[i] = clip(((a[i] * wt + round) >> denom) + off, max);
         }
       }
       for (let j = 0, i = 0; j < size; j++) for (let k = 0, q = o + j * stride; k < size; k++) dst[q + k] = this.a[i++];
@@ -438,7 +454,7 @@ class PictureRecon {
   private srcO = 0;
   private srcS = 0;
   /** Point at reference samples, through a clamped copy when the block reaches outside the picture. */
-  private source(s: Uint8Array, stride: number, h: number, x: number, y: number, before: number, size: number): Uint8Array {
+  private source(s: Samples, stride: number, h: number, x: number, y: number, before: number, size: number): Samples {
     x -= before, y -= before;
     if (x >= 0 && y >= 0 && x + size <= stride && y + size <= h) {
       this.srcO = (y + before) * stride + x + before;
@@ -455,31 +471,31 @@ class PictureRecon {
     return t;
   }
 
-  private luma(ref: Uint8Array, stride: number, h: number, x: number, y: number, mx: number, my: number, n: number, dst: Uint8Array) {
-    const fx = mx & 3, fy = my & 3;
+  private luma(ref: Samples, stride: number, h: number, x: number, y: number, mx: number, my: number, n: number, dst: Samples) {
+    const fx = mx & 3, fy = my & 3, clip = this.clip;
     const s = this.source(ref, stride, h, x + (mx >> 2), y + (my >> 2), 2, n + 5), o = this.srcO, S = this.srcS;
     if (!fx && !fy) return void copyOut(s, o, S, n, dst);
     if (!fy) {
-      halfH(s, o, S, n, dst);
+      halfH(s, o, S, n, dst, clip);
       if (fx !== 2) avgWith(s, o + (fx >> 1), S, n, dst);
     } else if (!fx) {
-      halfV(s, o, S, n, dst);
+      halfV(s, o, S, n, dst, clip);
       if (fy !== 2) avgWith(s, o + (fy >> 1) * S, S, n, dst);
     } else if (fx === 2 || fy === 2) {
       this.halfHV(s, o, S, n, dst);
       if (fx === 2 && fy === 2) return;
-      if (fx === 2) halfH(s, o + (fy >> 1) * S, S, n, this.aux);
-      else halfV(s, o + (fx >> 1), S, n, this.aux);
+      if (fx === 2) halfH(s, o + (fy >> 1) * S, S, n, this.aux, clip);
+      else halfV(s, o + (fx >> 1), S, n, this.aux, clip);
       avgWith(this.aux, 0, n, n, dst);
     } else {
-      halfH(s, o + (fy >> 1) * S, S, n, dst);
-      halfV(s, o + (fx >> 1), S, n, this.aux);
+      halfH(s, o + (fy >> 1) * S, S, n, dst, clip);
+      halfV(s, o + (fx >> 1), S, n, this.aux, clip);
       avgWith(this.aux, 0, n, n, dst);
     }
   }
 
-  private halfHV(s: Uint8Array, o: number, S: number, n: number, dst: Uint8Array) {
-    const m = this.mid;
+  private halfHV(s: Samples, o: number, S: number, n: number, dst: Samples) {
+    const m = this.mid, clip = this.clip;
     for (let j = 0; j < n + 5; j++) {
       const r = o + (j - 2) * S;
       for (let i = 0; i < n; i++) {
@@ -490,12 +506,12 @@ class PictureRecon {
     for (let j = 0, k = 0; j < n; j++) {
       for (let i = 0; i < n; i++, k++) {
         const v = m[k] + m[k + 5 * n] - 5 * (m[k + n] + m[k + 4 * n]) + 20 * (m[k + 2 * n] + m[k + 3 * n]);
-        dst[k] = CLIP[((v + 512) >> 10) + CLIP0];
+        dst[k] = clip[((v + 512) >> 10) + CLIP0];
       }
     }
   }
 
-  private chroma(ref: Uint8Array, stride: number, h: number, x: number, y: number, mx: number, my: number, n: number, dst: Uint8Array) {
+  private chroma(ref: Samples, stride: number, h: number, x: number, y: number, mx: number, my: number, n: number, dst: Samples) {
     const fx = mx & 7, fy = my & 7;
     const s = this.source(ref, stride, h, x + (mx >> 3), y + (my >> 3), 0, n + 1), o = this.srcO, S = this.srcS;
     const a = (8 - fx) * (8 - fy), b = fx * (8 - fy), c = (8 - fx) * fy, d = fx * fy;
@@ -507,7 +523,7 @@ class PictureRecon {
   // ---- deblocking ----------------------------------------------------------
 
   deblock() {
-    const { pic, W, S } = this, n = pic.n, bs = new Uint8Array(4), CS = S / 2;
+    const { pic, W, S, qpOff } = this, n = pic.n, up = this.out.depth - 8, bs = new Uint8Array(4), CS = S / 2;
     const { y: Y, u: U, v: V_ } = this.out;
     for (let mb = 0; mb < n; mb++) {
       if (pic.sliceId[mb] < 0) continue;
@@ -527,12 +543,12 @@ class PictureRecon {
           } else if (t8 && e & 1) continue;
           if (!this.strengths(mb, p, e, dir, bs)) continue;
           const qp = (pic.qp[mb] + pic.qp[p] + 1) >> 1;
-          filterLuma(Y, oy + e * 4 * along, along, across, qp + aOff, qp + bOff, bs);
+          filterLuma(Y, oy + e * 4 * along, along, across, qp + aOff, qp + bOff, bs, up);
           if (e & 1) continue;
           for (let c = 0; c < 2; c++) {
             const off = c ? st.pps.secondChromaQpOffset : st.pps.chromaQpOffset;
-            const cq = (chromaQp(pic.qp[mb], off) + chromaQp(pic.qp[p], off) + 1) >> 1;
-            filterChroma(c ? V_ : U, oc + e * 2 * cAlong, cAlong, cAcross, cq + aOff, cq + bOff, bs);
+            const cq = (chromaQp(pic.qp[mb], off, -qpOff) + chromaQp(pic.qp[p], off, -qpOff) + 1) >> 1;
+            filterChroma(c ? V_ : U, oc + e * 2 * cAlong, cAlong, cAcross, cq + aOff, cq + bOff, bs, up);
           }
         }
       }
@@ -583,33 +599,33 @@ function implicitWeights(s: SliceInfo, poc: number, stream: Stream): Int16Array 
   return out;
 }
 
-function copyBlock(s: Uint8Array, d: Uint8Array, stride: number, x: number, y: number, n: number) {
+function copyBlock(s: Samples, d: Samples, stride: number, x: number, y: number, n: number) {
   for (let j = 0; j < n; j++) {
     const o = (y + j) * stride + x;
     for (let i = 0; i < n; i++) d[o + i] = s[o + i];
   }
 }
 
-function copyOut(s: Uint8Array, o: number, S: number, n: number, dst: Uint8Array) {
+function copyOut(s: Samples, o: number, S: number, n: number, dst: Samples) {
   for (let j = 0, k = 0; j < n; j++) for (let i = 0, p = o + j * S; i < n; i++) dst[k++] = s[p++];
 }
 
-function avgWith(s: Uint8Array, o: number, S: number, n: number, dst: Uint8Array) {
+function avgWith(s: Samples, o: number, S: number, n: number, dst: Samples) {
   for (let j = 0, k = 0; j < n; j++) for (let i = 0, p = o + j * S; i < n; i++, k++) dst[k] = (dst[k] + s[p++] + 1) >> 1;
 }
 
-function halfH(s: Uint8Array, o: number, S: number, n: number, dst: Uint8Array) {
+function halfH(s: Samples, o: number, S: number, n: number, dst: Samples, clip: Uint16Array) {
   for (let j = 0, k = 0; j < n; j++) {
     for (let i = 0, p = o + j * S; i < n; i++, p++) {
-      dst[k++] = CLIP[((s[p - 2] + s[p + 3] - 5 * (s[p - 1] + s[p + 2]) + 20 * (s[p] + s[p + 1]) + 16) >> 5) + CLIP0];
+      dst[k++] = clip[((s[p - 2] + s[p + 3] - 5 * (s[p - 1] + s[p + 2]) + 20 * (s[p] + s[p + 1]) + 16) >> 5) + CLIP0];
     }
   }
 }
 
-function halfV(s: Uint8Array, o: number, S: number, n: number, dst: Uint8Array) {
+function halfV(s: Samples, o: number, S: number, n: number, dst: Samples, clip: Uint16Array) {
   for (let j = 0, k = 0; j < n; j++) {
     for (let i = 0, p = o + j * S; i < n; i++, p++) {
-      dst[k++] = CLIP[((s[p - 2 * S] + s[p + 3 * S] - 5 * (s[p - S] + s[p + 2 * S]) + 20 * (s[p] + s[p + S]) + 16) >> 5) + CLIP0];
+      dst[k++] = clip[((s[p - 2 * S] + s[p + 3 * S] - 5 * (s[p - S] + s[p + 2 * S]) + 20 * (s[p] + s[p + S]) + 16) >> 5) + CLIP0];
     }
   }
 }
@@ -634,7 +650,7 @@ function idct8(d: Int32Array, o: number, s: number) {
 const V = 0, H = 1, DC = 2, PLANE = 3;
 
 /** Intra 16x16 luma, and 8x8 chroma other than DC. */
-function predSquare(s: Uint8Array, S: number, o: number, n: number, mode: number, left: boolean, top: boolean) {
+function predSquare(s: Samples, S: number, o: number, n: number, mode: number, left: boolean, top: boolean, max: number) {
   if (mode === V) {
     for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) s[o + y * S + x] = s[o - S + x];
   } else if (mode === H) {
@@ -642,7 +658,7 @@ function predSquare(s: Uint8Array, S: number, o: number, n: number, mode: number
   } else if (mode === DC) {
     let sum = 0;
     for (let i = 0; i < n; i++) sum += (top ? s[o - S + i] : 0) + (left ? s[o + i * S - 1] : 0);
-    const v = top && left ? (sum + n) >> 5 : top || left ? (sum + 8) >> 4 : 128;
+    const v = top && left ? (sum + n) >> 5 : top || left ? (sum + 8) >> 4 : (max + 1) >> 1;
     for (let y = 0; y < n; y++) s.fill(v, o + y * S, o + y * S + n);
   } else {
     const c = n / 2;
@@ -654,12 +670,12 @@ function predSquare(s: Uint8Array, S: number, o: number, n: number, mode: number
     const b = n === 16 ? (5 * h + 32) >> 6 : (34 * h + 32) >> 6, g = n === 16 ? (5 * v + 32) >> 6 : (34 * v + 32) >> 6;
     const a = 16 * (s[o + (n - 1) * S - 1] + s[o - S + n - 1]);
     for (let y = 0; y < n; y++) {
-      for (let x = 0; x < n; x++) s[o + y * S + x] = clip255((a + b * (x - c + 1) + g * (y - c + 1) + 16) >> 5);
+      for (let x = 0; x < n; x++) s[o + y * S + x] = clip((a + b * (x - c + 1) + g * (y - c + 1) + 16) >> 5, max);
     }
   }
 }
 
-function predChromaDc(s: Uint8Array, S: number, o: number, left: boolean, top: boolean) {
+function predChromaDc(s: Samples, S: number, o: number, left: boolean, top: boolean, grey: number) {
   for (let k = 0; k < 4; k++) {
     const x = (k & 1) * 4, y = (k >> 1) * 4, p = o + y * S + x;
     let l = 0, t = 0;
@@ -668,22 +684,22 @@ function predChromaDc(s: Uint8Array, S: number, o: number, left: boolean, top: b
       if (top) t += s[p - y * S - S + i];
     }
     let v: number;
-    if (k === 1) v = top ? (t + 2) >> 2 : left ? (l + 2) >> 2 : 128;
-    else if (k === 2) v = left ? (l + 2) >> 2 : top ? (t + 2) >> 2 : 128;
-    else v = top && left ? (t + l + 4) >> 3 : top ? (t + 2) >> 2 : left ? (l + 2) >> 2 : 128;
+    if (k === 1) v = top ? (t + 2) >> 2 : left ? (l + 2) >> 2 : grey;
+    else if (k === 2) v = left ? (l + 2) >> 2 : top ? (t + 2) >> 2 : grey;
+    else v = top && left ? (t + l + 4) >> 3 : top ? (t + 2) >> 2 : left ? (l + 2) >> 2 : grey;
     for (let j = 0; j < 4; j++) s.fill(v, p + j * S, p + j * S + 4);
   }
 }
 
 /** Intra 4x4 and 8x8, from the neighbours laid out along `e` with the corner at index 16. */
-function predDirectional(s: Uint8Array, S: number, o: number, n: number, mode: number, e: Int32Array, left: boolean, top: boolean) {
+function predDirectional(s: Samples, S: number, o: number, n: number, mode: number, e: Int32Array, left: boolean, top: boolean, grey: number) {
   const f3 = (i: number) => (e[i - 1] + 2 * e[i] + e[i + 1] + 2) >> 2, f2 = (i: number) => (e[i] + e[i + 1] + 1) >> 1;
   const T = 17, L = 15, last = 2 * n - 1;
   if (mode === 2) {
     let sum = 0;
     for (let i = 0; i < n; i++) sum += (top ? e[T + i] : 0) + (left ? e[L - i] : 0);
     const sh = n === 4 ? 2 : 3;
-    const v = top && left ? (sum + n) >> (sh + 1) : top || left ? (sum + n / 2) >> sh : 128;
+    const v = top && left ? (sum + n) >> (sh + 1) : top || left ? (sum + n / 2) >> sh : grey;
     for (let y = 0; y < n; y++) s.fill(v, o + y * S, o + y * S + n);
     return;
   }
@@ -730,11 +746,11 @@ function predDirectional(s: Uint8Array, S: number, o: number, n: number, mode: n
 
 // ---- loop filter ---------------------------------------------------------------
 
-/** Filter 16 samples along an edge. `d` steps across the edge, `a` along it. */
-function filterLuma(s: Uint8Array, o: number, d: number, a: number, ia: number, ib: number, bs: Uint8Array) {
+/** Filter 16 samples along an edge. `d` steps across the edge, `a` along it. `up` is the depth above 8 bits. */
+function filterLuma(s: Samples, o: number, d: number, a: number, ia: number, ib: number, bs: Uint8Array, up: number) {
   ia = ia < 0 ? 0 : ia > 51 ? 51 : ia;
   ib = ib < 0 ? 0 : ib > 51 ? 51 : ib;
-  const alpha = ALPHA[ia], beta = BETA[ib];
+  const alpha = ALPHA[ia] << up, beta = BETA[ib] << up, max = (256 << up) - 1;
   if (!alpha || !beta) return;
   for (let i = 0; i < 16; i++, o += a) {
     const b = bs[i >> 2];
@@ -743,12 +759,12 @@ function filterLuma(s: Uint8Array, o: number, d: number, a: number, ia: number, 
     if (Math.abs(p0 - q0) >= alpha || Math.abs(p1 - p0) >= beta || Math.abs(q1 - q0) >= beta) continue;
     const p2 = s[o - 3 * d], q2 = s[o + 2 * d], ap = Math.abs(p2 - p0) < beta, aq = Math.abs(q2 - q0) < beta;
     if (b < 4) {
-      const t0 = TC0[b - 1][ia], tc = t0 + (ap ? 1 : 0) + (aq ? 1 : 0), avg = (p0 + q0 + 1) >> 1;
+      const t0 = TC0[b - 1][ia] << up, tc = t0 + (ap ? 1 : 0) + (aq ? 1 : 0), avg = (p0 + q0 + 1) >> 1;
       if (ap) s[o - 2 * d] = p1 + Math.max(-t0, Math.min(t0, (p2 + avg - 2 * p1) >> 1));
       if (aq) s[o + d] = q1 + Math.max(-t0, Math.min(t0, (q2 + avg - 2 * q1) >> 1));
       const delta = Math.max(-tc, Math.min(tc, ((q0 - p0) * 4 + (p1 - q1) + 4) >> 3));
-      s[o - d] = clip255(p0 + delta);
-      s[o] = clip255(q0 - delta);
+      s[o - d] = clip(p0 + delta, max);
+      s[o] = clip(q0 - delta, max);
     } else {
       const near = Math.abs(p0 - q0) < (alpha >> 2) + 2;
       if (near && ap) {
@@ -765,10 +781,10 @@ function filterLuma(s: Uint8Array, o: number, d: number, a: number, ia: number, 
   }
 }
 
-function filterChroma(s: Uint8Array, o: number, d: number, a: number, ia: number, ib: number, bs: Uint8Array) {
+function filterChroma(s: Samples, o: number, d: number, a: number, ia: number, ib: number, bs: Uint8Array, up: number) {
   ia = ia < 0 ? 0 : ia > 51 ? 51 : ia;
   ib = ib < 0 ? 0 : ib > 51 ? 51 : ib;
-  const alpha = ALPHA[ia], beta = BETA[ib];
+  const alpha = ALPHA[ia] << up, beta = BETA[ib] << up, max = (256 << up) - 1;
   if (!alpha || !beta) return;
   for (let i = 0; i < 8; i++, o += a) {
     const b = bs[i >> 1];
@@ -776,9 +792,9 @@ function filterChroma(s: Uint8Array, o: number, d: number, a: number, ia: number
     const p0 = s[o - d], p1 = s[o - 2 * d], q0 = s[o], q1 = s[o + d];
     if (Math.abs(p0 - q0) >= alpha || Math.abs(p1 - p0) >= beta || Math.abs(q1 - q0) >= beta) continue;
     if (b < 4) {
-      const tc = TC0[b - 1][ia] + 1, delta = Math.max(-tc, Math.min(tc, ((q0 - p0) * 4 + (p1 - q1) + 4) >> 3));
-      s[o - d] = clip255(p0 + delta);
-      s[o] = clip255(q0 - delta);
+      const tc = (TC0[b - 1][ia] << up) + 1, delta = Math.max(-tc, Math.min(tc, ((q0 - p0) * 4 + (p1 - q1) + 4) >> 3));
+      s[o - d] = clip(p0 + delta, max);
+      s[o] = clip(q0 - delta, max);
     } else {
       s[o - d] = (2 * p1 + p0 + q1 + 2) >> 2;
       s[o] = (2 * q1 + q0 + p1 + 2) >> 2;
@@ -795,7 +811,7 @@ export class Reconstructor {
   private readonly limit: number;
 
   constructor(readonly stream: Stream, budgetBytes = 384 << 20) {
-    const s = stream.sps, frame = s ? s.mbW * s.mbH * 384 : 1;
+    const s = stream.sps, frame = s ? s.mbW * s.mbH * (s.bitDepth > 8 ? 768 : 384) : 1;
     this.limit = Math.max(20, Math.floor(budgetBytes / frame));
   }
 
@@ -840,7 +856,7 @@ export class Reconstructor {
   }
 
   private build(id: number, keep: boolean): Recon {
-    const dec = this.stream.decode(id, { coefs: true }), out = new Planes(dec.pic.mbW * 16, dec.pic.mbH * 16);
+    const dec = this.stream.decode(id, { coefs: true }), out = new Planes(dec.pic.mbW * 16, dec.pic.mbH * 16, this.stream.sps!.bitDepth);
     const refOf = (r: number) => {
       const p = r >= 0 ? this.cache.get(r) : undefined;
       return p ? this.touch(r, p) : null;

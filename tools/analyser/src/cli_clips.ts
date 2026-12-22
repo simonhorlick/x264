@@ -53,7 +53,7 @@ const [mode, list] = given[0] ?? ["crf", "22,27,32,37"], rates = [...new Set(lis
 if (!rates.length || rates.some((r) => !(r >= 0))) fail(`--${mode} needs numbers separated by commas`);
 const stray = args.find((a) => a.startsWith("-"));
 if (stray) fail(`unknown option ${stray}\n${USAGE}`);
-for (const o of [optsA, optsB ?? ""]) if (/(^|\s)(--(crf|qp|bitrate|frames|output|dump-trace)|-[oBq])\b/.test(o)) fail(`"${o}": rates, frames and files are set for all encodes alike`);
+for (const o of [optsA, optsB ?? ""]) if (/(^|\s)(--(crf|qp|bitrate|frames|output|dump-trace)|-[oBq])(?![\w-])/.test(o)) fail(`"${o}": rates, frames and files are set for all encodes alike`);
 
 const words = (s: string) => s.split(/\s+/).filter((x) => x);
 

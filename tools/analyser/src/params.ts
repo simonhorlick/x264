@@ -9,6 +9,7 @@ export interface Sps {
   profile: number;
   level: number;
   chromaFormat: number;
+  /** Bits per sample, luma and chroma: 8 or 10. */
   bitDepth: number;
   lossless: boolean;
   /** Scaling lists in raster order: six 4x4 then two 8x8, or null for flat. */
@@ -85,6 +86,9 @@ function scalingMatrix(r: BitReader, count: number, fallback: Uint8Array[]): Uin
 
 const HIGH_PROFILES = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]);
 
+/** Steps that the scale of quantizers extends below 0 (QpBdOffset): each bit of depth doubles the range twice over. */
+export const qpOffset = (bitDepth: number) => 6 * (bitDepth - 8);
+
 export function parseSps(rb: Rbsp): Sps {
   const r = new BitReader(rb.buf, rb.bytes * 8);
   const profile = r.bits(8);
@@ -148,7 +152,8 @@ export function parseSps(rb: Rbsp): Sps {
     }
   }
   if (chromaFormat !== 1) sps.unsupported = `chroma format ${["4:0:0", "4:2:0", "4:2:2", "4:4:4"][chromaFormat]}`;
-  else if (bitDepth !== 8 || bitDepthC !== 8) sps.unsupported = `${bitDepth}-bit`;
+  else if (bitDepth !== bitDepthC) sps.unsupported = `${bitDepth}-bit luma with ${bitDepthC}-bit chroma`;
+  else if (bitDepth !== 8 && bitDepth !== 10) sps.unsupported = `${bitDepth}-bit`;
   else if (!frameMbsOnly) sps.unsupported = "interlaced";
   else if (lossless) sps.unsupported = "lossless";
   else if (pocType === 1) sps.unsupported = "pic_order_cnt_type 1";

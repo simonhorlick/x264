@@ -1,3 +1,7 @@
+/** Samples: bytes at 8 bits, words above. */
+export type Samples = Uint8Array | Uint16Array;
+export const newSamples = (n: number, depth: number): Samples => depth > 8 ? new Uint16Array(n) : new Uint8Array(n);
+
 /** Macroblock classes, numbered as x264's mb_class_e. */
 export const I_4x4 = 0, I_8x8 = 1, I_16x16 = 2, I_PCM = 3, P_L0 = 4, P_8x8 = 5, P_SKIP = 6, B_DIRECT = 7,
   B_L0_L0 = 8, B_BI_BI = 16, B_8x8 = 17, B_SKIP = 18, MB_NONE = 255;
@@ -56,7 +60,8 @@ export class Pic {
   readonly cbp: Uint8Array;
   /** Coded block flags: luma 4x4 raster in bits 0-15, Cb AC 16-19, Cr AC 20-23, luma DC 24, Cb DC 25, Cr DC 26. */
   readonly cbf: Uint32Array;
-  readonly qp: Uint8Array;
+  /** Luma QP on the scale of the standard, where 51 is the coarsest at any depth and 10 bits go down to -12. */
+  readonly qp: Int8Array;
   readonly chromaMode: Uint8Array;
   readonly i16Mode: Uint8Array;
   /** Intra 4x4/8x8 modes per 4x4 block in raster order, -1 when not coded that way. */
@@ -78,11 +83,11 @@ export class Pic {
   /** Bit per luma 4x4 block (raster) whose transform block has coefficients; an 8x8 transform sets all four. */
   readonly nz: Uint16Array;
   /** Samples of I_PCM macroblocks: 256 luma, 64 Cb, 64 Cr. */
-  pcm: Map<number, Uint8Array> | null = null;
+  pcm: Map<number, Samples> | null = null;
   readonly ledger: Float32Array;
   /** x264 RDO model cost per macroblock, in bits. CABAC only. */
   readonly model: Float32Array;
-  coef: Int16Array | null = null;
+  coef: Int16Array | Int32Array | null = null;
   detail: Map<number, SyntaxElement[]> | null = null;
 
   constructor(readonly id: number, readonly mbW: number, readonly mbH: number) {
@@ -94,7 +99,7 @@ export class Pic {
     this.t8 = new Uint8Array(n);
     this.cbp = new Uint8Array(n);
     this.cbf = new Uint32Array(n);
-    this.qp = new Uint8Array(n);
+    this.qp = new Int8Array(n);
     this.chromaMode = new Uint8Array(n);
     this.i16Mode = new Uint8Array(n);
     this.ipred = new Int8Array(n * 16).fill(-1);

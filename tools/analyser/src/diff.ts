@@ -15,6 +15,7 @@ export const DIFF_LABELS: Record<typeof DIFF_KINDS[number], string> = {
 /** Words of signature per macroblock, one for each kind of difference. */
 export const SIG_WORDS = 5;
 
+/** Add a value to a hash. The hash has to be mixed already: the first of two small values goes in with mix(1, v). */
 const mix = (h: number, v: number) => {
   h = Math.imul(h ^ v, 0x9e3779b1);
   return h ^ h >>> 15;
@@ -48,7 +49,7 @@ export function signature(dec: Decoded, displayOf: (id: number) => number): Uint
     let part = 0, pred = 0, res = 0, derived = 0;
     if (kind === 3) {
       part = c + 1;
-      pred = pic.chromaMode[mb];
+      pred = mix(1, pic.chromaMode[mb]);
       if (c === I_16x16) pred = mix(pred, pic.i16Mode[mb]);
       else for (let i = 0; i < 16; i++) pred = mix(pred, pic.ipred[mb * 16 + i]);
     } else if (kind < 3) {
@@ -71,7 +72,7 @@ export function signature(dec: Decoded, displayOf: (id: number) => number): Uint
       if (p) for (let i = 0; i < p.length; i++) res = res + at(i, p[i]) | 0;
     } else if (pic.cbp[mb] || c === I_16x16) {
       const t8 = pic.t8[mb] && c !== I_4x4 && c !== I_16x16 || c === I_8x8, cavlc = !info.slices[pic.sliceId[mb]].pps.cabac;
-      res = mix(pic.cbp[mb] | (t8 ? 64 : 0), pic.qp[mb]);
+      res = mix(mix(1, pic.cbp[mb] | (t8 ? 64 : 0)), pic.qp[mb]);
       for (let i = 0, b = mb * COEF_PER_MB; i < COEF_PER_MB; i++) {
         const v = coef[b + i];
         // CAVLC deals the coefficients of an 8x8 transform out to four blocks.

@@ -20,19 +20,21 @@ export const gradient = (stops: Rgb[]) => `linear-gradient(90deg,${stops.map((c)
 /** Limited-range Y'CbCr to RGBA. The matrix is the usual guess from the picture size. */
 export function planesToRgba(p: Planes, out: Uint8ClampedArray, hd = p.h >= 720) {
   const rv = hd ? 1.793 : 1.596, gu = hd ? 0.213 : 0.392, gv = hd ? 0.533 : 0.813, bu = hd ? 2.112 : 2.017;
+  const s = 1 / (1 << (p.depth - 8));
   for (let y = 0, i = 0, o = 0; y < p.h; y++) {
     const c = (y >> 1) * (p.w >> 1);
     for (let x = 0; x < p.w; x++, i++, o += 4) {
-      const l = 1.164 * (p.y[i] - 16), u = p.u[c + (x >> 1)] - 128, v = p.v[c + (x >> 1)] - 128;
+      const l = 1.164 * (p.y[i] * s - 16), u = p.u[c + (x >> 1)] * s - 128, v = p.v[c + (x >> 1)] * s - 128;
       out[o] = l + rv * v, out[o + 1] = l - gu * u - gv * v, out[o + 2] = l + bu * u, out[o + 3] = 255;
     }
   }
 }
 
-/** Luma difference around mid-grey. */
+/** Luma difference around mid-grey, in steps of 8 bits whatever the depth of either. */
 export function differenceToRgba(a: Planes, b: Planes, gain: number, out: Uint8ClampedArray) {
+  const p = gain / (1 << (a.depth - 8)), q = gain / (1 << (b.depth - 8));
   for (let i = 0, o = 0; i < a.y.length; i++, o += 4) {
-    out[o] = out[o + 1] = out[o + 2] = 128 + (a.y[i] - b.y[i]) * gain;
+    out[o] = out[o + 1] = out[o + 2] = 128 + a.y[i] * p - b.y[i] * q;
     out[o + 3] = 255;
   }
 }

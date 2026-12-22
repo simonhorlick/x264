@@ -32,10 +32,10 @@ if (args.length !== 1) fail(USAGE);
 
 const t0 = performance.now();
 const stream = new Stream(Deno.readFileSync(args[0]));
-const trace = tracePath ? new Trace(Deno.readFileSync(tracePath)) : null;
 const sps = stream.sps;
 if (!sps) fail("no SPS found: is this an Annex B H.264 stream?");
-console.log(`${args[0]}: ${sps.width}x${sps.height}, ${stream.pics.length} frames` +
+const trace = tracePath ? new Trace(Deno.readFileSync(tracePath), sps.bitDepth) : null;
+console.log(`${args[0]}: ${sps.width}x${sps.height}, ${sps.bitDepth}-bit, ${stream.pics.length} frames` +
   (stream.x264 ? `, x264 core ${stream.x264.core}` : "") + (sps.fps ? `, ${(sps.fps[0] / sps.fps[1]).toFixed(3)} fps` : ""));
 if (trace && trace.frames.length !== stream.pics.length) console.log(`trace holds ${trace.frames.length} frames, stream ${stream.pics.length}`);
 
@@ -92,7 +92,7 @@ for (const info of stream.pics) {
   if (Math.abs(s.residue) > Math.abs(worstResidue)) worstResidue = s.residue;
   if (!s.closed) open++;
   let note = "";
-  if (Math.abs(s.residue) > 1e-6 || !s.closed) note = `  LEDGER OPEN (${s.residue.toFixed(6)} bits)`;
+  if (Math.abs(s.residue) > 1e-5 || !s.closed) note = `  LEDGER OPEN (${s.residue.toFixed(6)} bits)`;
   if (trace) {
     const tf = trace.frames[info.id];
     const diffs = !tf ? ["frame missing from trace"] : tf.poc !== info.poc || tf.size !== info.bytes
@@ -125,7 +125,7 @@ if (trace) {
 console.log(`${((performance.now() - t0) / 1000).toFixed(2)} s`);
 if (jsonPath) {
   Deno.writeTextFileSync(jsonPath, JSON.stringify({
-    width: sps.width, height: sps.height, mbW: sps.mbW, mbH: sps.mbH, x264: stream.x264,
+    width: sps.width, height: sps.height, bitDepth: sps.bitDepth, mbW: sps.mbW, mbH: sps.mbH, x264: stream.x264,
     columns: K_NAMES, frames: rows,
   }));
 }

@@ -8,15 +8,16 @@
 //
 //   deno task test [clip.y4m ...]        clips default to $X264_CLIPS/*_cif.y4m
 import { createHash } from "node:crypto";
-import { bdRate, clipBdRate, differing, groupChange, kbps, Results, sizeChange, totalBits } from "../src/clips.ts";
+import { bdRate, clipBdRate, differing, groupChange, kbps, mean, Results, sizeChange, totalBits } from "../src/clips.ts";
 import { compareSignatures, DIFF_KINDS, signature } from "../src/diff.ts";
 import { Reconstructor } from "../src/recon.ts";
 import { type PicInfo, Stream } from "../src/stream.ts";
 import { Trace, type TraceFrame } from "../src/trace.ts";
 import { Unsupported } from "../src/params.ts";
 import { CLASS_NAMES } from "../src/pic.ts";
-import { mbSsd, Y4m } from "../src/y4m.ts";
+import { frameSsd, mbSsd, psnr, Y4m } from "../src/y4m.ts";
 import { clipsPage, firstView } from "../web/clips.ts";
+import { buildPage } from "../scripts/build.ts";
 
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const X264 = Deno.env.get("X264") ?? ROOT + "x264";
@@ -24,7 +25,8 @@ const CLIPS = Deno.env.get("X264_CLIPS") ?? Deno.env.get("HOME") + "/x264-clips"
 const FFMPEG = Deno.env.get("FFMPEG") ?? "ffmpeg";
 const FRAMES = Deno.env.get("FRAMES") ?? "24";
 
-const CASES: [string, string][] = [
+/** Name, settings, and whether to encode a 10-bit version of the clips. */
+const CASES: [string, string, boolean?][] = [
   ["defaults", ""],
   ["ultrafast", "--preset ultrafast"],
   ["superfast", "--preset superfast"],
@@ -78,6 +80,32 @@ const CASES: [string, string][] = [
   ["no fast pskip, no decimate", "--no-fast-pskip --no-dct-decimate --trellis 0"],
   ["no mbtree, aq 2", "--no-mbtree --aq-mode 2"],
   ["film grain tune", "--tune grain"],
+  ["10-bit", "--output-depth 10"],
+  ["10-bit ultrafast", "--output-depth 10 --preset ultrafast"],
+  ["10-bit slow", "--output-depth 10 --preset slow"],
+  ["10-bit placebo", "--output-depth 10 --preset placebo"],
+  ["10-bit cavlc", "--output-depth 10 --no-cabac --preset slower --partitions all"],
+  ["10-bit cavlc low qp", "--output-depth 10 --no-cabac --qp 4"],
+  ["10-bit temporal direct", "--output-depth 10 --direct temporal"],
+  ["10-bit weightp 1", "--output-depth 10 --weightp 1"],
+  ["10-bit 4 slices, constrained intra", "--output-depth 10 --slices 4 --constrained-intra"],
+  ["10-bit intra only", "--output-depth 10 --keyint 1"],
+  ["10-bit intra refresh", "--output-depth 10 --intra-refresh --keyint 12"],
+  ["10-bit no 8x8dct, small partitions", "--output-depth 10 --no-8x8dct --partitions all --preset slow"],
+  // The options count QPs from 0, which is -12 in the stream.
+  ["10-bit qp 1", "--output-depth 10 --qp 1"],
+  ["10-bit qp 1 no psy (PCM)", "--output-depth 10 --qp 1 --psy-rd 0:0 --preset slow"],
+  ["10-bit qp 1 cavlc", "--output-depth 10 --qp 1 --no-cabac"],
+  ["10-bit qp 12", "--output-depth 10 --qp 12"],
+  ["10-bit qp 63", "--output-depth 10 --qp 63"],
+  ["10-bit crf -6", "--output-depth 10 --crf -6"],
+  ["10-bit vbv", "--output-depth 10 --vbv-maxrate 200 --vbv-bufsize 60"],
+  ["10-bit deblock offsets", "--output-depth 10 --deblock -2:1"],
+  ["10-bit cropped", "--output-depth 10 --vf crop:2,4,8,6"],
+  ["10-bit jvt matrices", "--output-depth 10 --cqm jvt"],
+  ["10-bit from 10-bit", "--output-depth 10", true],
+  ["10-bit from 10-bit, low qp", "--output-depth 10 --qp 8", true],
+  ["8-bit from 10-bit", "--output-depth 8", true],
 ];
 if (await exists(ROOT + "encoder/mvtrellis.c")) CASES.push(["mv trellis", "--mv-trellis"]);
 
@@ -87,11 +115,13 @@ const FIXED = "--b-adapt 0 --scenecut 0 --weightp 0";
 const PAIRS: [string, string, string][] = [
   ["entropy coders", "--preset ultrafast --8x8dct --bframes 3 --qp 26", "--preset ultrafast --8x8dct --bframes 3 --qp 26 --cabac"],
   ["subme", FIXED, `${FIXED} --subme 4`],
+  ["10-bit entropy coders", "--output-depth 10 --preset ultrafast --8x8dct --bframes 3 --qp 38", "--output-depth 10 --preset ultrafast --8x8dct --bframes 3 --qp 38 --cabac"],
+  ["8-bit and 10-bit", FIXED, `${FIXED} --output-depth 10`],
 ];
 
 const UNSUPPORTED: [string, string][] = [
   ["interlaced", "--tff"],
-  ["10-bit", "--output-depth 10"],
+  ["10-bit 4:2:2", "--output-depth 10 --output-csp i422"],
   ["4:4:4", "--output-csp i444"],
   ["lossless", "--qp 0"],
 ];
@@ -111,12 +141,22 @@ async function x264(args: string[]) {
 }
 
 /** MD5 of every frame ffmpeg decodes, in output order. */
-async function ffmpegMd5(file: string): Promise<string[]> {
-  const args = ["-v", "error", "-i", file, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "framemd5", "-"];
+async function ffmpegMd5(file: string, depth: number): Promise<string[]> {
+  const args = ["-v", "error", "-i", file, "-fps_mode", "passthrough", "-pix_fmt", depth > 8 ? `yuv420p${depth}le` : "yuv420p", "-f", "framemd5", "-"];
   const out = await new Deno.Command(FFMPEG, { args, stdout: "piped", stderr: "piped" }).output();
   if (!out.success) throw new Error(`ffmpeg: ${new TextDecoder().decode(out.stderr).trim()}`);
   const lines = new TextDecoder().decode(out.stdout).split("\n").filter((l) => l && !l.startsWith("#"));
   return lines.map((l) => l.split(",").pop()!.trim());
+}
+
+/** A version of the clip that uses all of 10 bits: blurred, so that the samples fall between the steps of 8. */
+async function deep(clip: string): Promise<string> {
+  const out = `${tmp}/${clip.split("/").pop()!.replace(/\.y4m$/, "")}_10bit.y4m`;
+  if (await exists(out)) return out;
+  const args = ["-v", "error", "-i", clip, "-frames:v", FRAMES, "-vf", "format=yuv420p10le,gblur=sigma=0.6", "-pix_fmt", "yuv420p10le", "-strict", "-1", out];
+  const r = await new Deno.Command(FFMPEG, { args, stderr: "piped" }).output();
+  if (!r.success) throw new Error(`ffmpeg: ${new TextDecoder().decode(r.stderr).trim()}`);
+  return out;
 }
 
 function same(a: Uint8Array, b: Uint8Array) {
@@ -173,10 +213,11 @@ const seen: Record<string, number> = {};
 const see = (k: string, n = 1) => seen[k] = (seen[k] ?? 0) + n;
 const t0 = performance.now();
 
-for (const [name, opts] of CASES) {
+for (const [name, opts, ten] of CASES) {
   if (only && !name.includes(only)) continue;
   const bad: string[] = [];
-  for (const clip of clips) {
+  for (const original of clips) {
+    const clip = ten ? await deep(original) : original;
     const base = `${tmp}/t`;
     const args = [...opts.split(" ").filter(Boolean), "--frames", FRAMES, "--quiet", "--no-progress"];
     try {
@@ -192,7 +233,9 @@ for (const [name, opts] of CASES) {
       }
       await x264([...args, ...one, "-o", `${base}.plain.264`, clip]);
       if (!same(traced, Deno.readFileSync(`${base}.plain.264`))) bad.push(`${clip}: stream changes when tracing`);
-      const stream = new Stream(data), trace = new Trace(Deno.readFileSync(`${base}.x264t`));
+      const stream = new Stream(data), depth = stream.sps!.bitDepth, trace = new Trace(Deno.readFileSync(`${base}.x264t`), depth);
+      if (depth !== (opts.includes("--output-depth 10") ? 10 : 8)) bad.push(`${clip}: ${depth}-bit`);
+      see(`${depth}-bit frames`, stream.pics.length);
       if (stream.nals.reduce((s, n) => s + n.size, 0) !== data.length) bad.push(`${clip}: NAL sizes do not sum to the file size`);
       if (trace.frames.length !== stream.pics.length) bad.push(`${clip}: ${stream.pics.length} frames, trace has ${trace.frames.length}`);
       for (const info of stream.pics) {
@@ -210,7 +253,8 @@ for (const [name, opts] of CASES) {
         }
         see("emulation prevention bytes", dec.overhead.emulationPrevention / 8);
         if (info.type === "i") see("non-IDR I frames");
-        if (Math.abs(dec.residue) > 1e-6) bad.push(`${clip} frame ${info.id}: ledger off by ${dec.residue} bits`);
+        // The rounding errors of the sum grow with the frame.
+        if (Math.abs(dec.residue) > 1e-6 + info.bytes * 8e-11) bad.push(`${clip} frame ${info.id}: ledger off by ${dec.residue} bits`);
         if (!dec.slices.every((s) => s.closed)) bad.push(`${clip} frame ${info.id}: slice does not end on its stop bit`);
         if (dec.slices.reduce((s, r) => s + r.mbCount, 0) !== dec.pic.n) bad.push(`${clip} frame ${info.id}: macroblock count`);
         const tf = trace.frames[info.id];
@@ -223,7 +267,7 @@ for (const [name, opts] of CASES) {
         // The traced QP offsets must explain the coded QPs. Only macroblocks that code a QP count,
         // and ratecontrol must hold one QP for the frame, so VBV and QP-RD presets are left out, as is
         // intra refresh, where x264 lowers the QP of the refreshed columns on purpose.
-        if (tf.look && !/vbv|bitrate|veryslow|placebo|subme|qp 51|qp 1\b|intra-refresh/.test(opts)) {
+        if (tf.look && !/vbv|bitrate|veryslow|placebo|subme|qp 51|qp 63|qp 1\b|intra-refresh/.test(opts)) {
           let n = 0, near = 0;
           for (let m = 0; m < dec.pic.n; m++) {
             if (!dec.pic.cbp[m] && dec.pic.cls[m] !== 2) continue;
@@ -239,11 +283,11 @@ for (const [name, opts] of CASES) {
         for (const d of checkTrace(trace, tf, info, stream)) bad.push(`${clip} frame ${info.id} (${info.type}): ${d}`);
         if (bad.length > 12) break;
       }
-      const want = await ffmpegMd5(`${base}.264`), recon = new Reconstructor(stream);
+      const want = await ffmpegMd5(`${base}.264`, depth), recon = new Reconstructor(stream);
       if (want.length !== stream.pics.length) bad.push(`${clip}: ffmpeg decodes ${want.length} frames, not ${stream.pics.length}`);
       const wrong: number[] = [];
       for (const info of stream.pics) {
-        const got = createHash("md5").update(recon.picture(info.id).cropped(info.sps)).digest("hex");
+        const s = recon.picture(info.id).cropped(info.sps), got = createHash("md5").update(new Uint8Array(s.buffer, s.byteOffset, s.byteLength)).digest("hex");
         if (got !== want[info.display]) wrong.push(info.id);
       }
       // The encoder's distortion must be what the reconstruction gives against the source, before deblocking.
@@ -252,7 +296,7 @@ for (const [name, opts] of CASES) {
         for (const type of "IPbB") {
           const info = stream.pics.findLast((p) => p.type === type);
           if (!info) continue;
-          const src = source.frame(info.display)!, pre = recon.detail(info.id).pre!, tf = trace.frames[info.id];
+          const src = source.frame(info.display, depth)!, pre = recon.detail(info.id).pre!, tf = trace.frames[info.id];
           for (let m = 0; m < trace.mbW * trace.mbH; m++) {
             const got = mbSsd(src, pre, m), want = trace.analysisMb(tf, m)!;
             if (want.masked) {
@@ -290,7 +334,7 @@ for (const [name, optsA, optsB] of PAIRS) {
     const args = (o: string, f: string) => [...o.split(" "), "--frames", FRAMES, "--quiet", "--no-progress", "--dump-trace", `${tmp}/${f}.x264t`, "-o", `${tmp}/${f}.264`, clip];
     try {
       await x264(args(optsA, "a")), await x264(args(optsB, "b"));
-      const [a, b] = ["a", "b"].map((f) => new Stream(Deno.readFileSync(`${tmp}/${f}.264`))), trace = new Trace(Deno.readFileSync(`${tmp}/a.x264t`));
+      const [a, b] = ["a", "b"].map((f) => new Stream(Deno.readFileSync(`${tmp}/${f}.264`))), trace = new Trace(Deno.readFileSync(`${tmp}/a.x264t`), a.sps!.bitDepth);
       if (a.pics.length !== b.pics.length) throw new Error("the streams differ in length");
       diffFrames(a, b).forEach((kinds, f) => {
         kinds.forEach((k) => counts[k]++);
@@ -337,9 +381,9 @@ for (const [name, opts] of UNSUPPORTED) {
 }
 
 /** Runs the clips command, and checks its results against the streams it wrote and against each other. */
-async function clipsCase(name: string, optsB: string | null, check: (r: Results, bad: string[]) => void) {
+async function clipsCase(name: string, optsB: string | null, check: (r: Results, bad: string[]) => void, list = clips.slice(0, 2)) {
   if (only && !name.includes(only)) return;
-  const bad: string[] = [], dir = `${tmp}/clips`, list = clips.slice(0, 2);
+  const bad: string[] = [], dir = `${tmp}/clips`;
   const run = async () => {
     const o = await new Deno.Command(Deno.execPath(), {
       args: ["run", "--allow-read", "--allow-write", "--allow-run", "--allow-env", new URL("../src/cli_clips.ts", import.meta.url).pathname,
@@ -361,6 +405,12 @@ async function clipsCase(name: string, optsB: string | null, check: (r: Results,
       if (e.intra + e.inter + e.skip !== blocks) bad.push(`${at}: ${e.intra + e.inter + e.skip} of ${blocks} blocks counted`);
       if (Math.abs(kbps(c, e) - bits * c.fps / c.frames / 1000) > 0.01) bad.push(`${at}: ${kbps(c, e)} kb/s`);
       if (!(e.psnr[0] > 20 && e.ssim > 0.5 && e.ssim < 1)) bad.push(`${at}: PSNR ${e.psnr[0]}, SSIM ${e.ssim}`);
+      // Our own PSNR, which the page shows for a frame, has to be x264's. But x264 does not deblock
+      // B-frames that nothing refers to, and measures them as they are.
+      const near = stream.pics.some((i) => i.type === "b") ? 0.1 : 0.002;
+      const source = new Y4m(Deno.readFileSync(c.source!.path)), recon = new Reconstructor(stream), depth = stream.sps!.bitDepth;
+      const own = mean(stream.pics.map((i) => psnr(frameSsd(recon.picture(i.id), source.frame(i.display, depth)!, i.sps)[0], c.width * c.height, depth)));
+      if (Math.abs(own - e.psnr[0]) > near) bad.push(`${at}: PSNR ${own}, x264 says ${e.psnr[0]}`);
       if (p.b && Math.abs(groupChange(p).reduce((a, b) => a + b, 0) - sizeChange(p)) > 1e-6) bad.push(`${at}: the changes by kind do not add up`);
     }
     check(r, bad);
@@ -381,12 +431,20 @@ await clipsCase("clips, one configuration", null, (r, bad) => r.configs.length =
 await clipsCase("clips, the same twice", "", (r, bad) => {
   for (const c of r.clips) for (const p of c.points) if (sizeChange(p) || differing(p)) bad.push(`${c.name} ${p.rate}: ${sizeChange(p)}%, ${differing(p)}% of blocks differ`);
 });
-await clipsCase("clips, a worse one", "--subme 1 --me dia --ref 1", (r, bad) => {
+await clipsCase("clips, a worse one", "--subme 1 --me dia --ref 1 --bframes 0", (r, bad) => {
   for (const c of r.clips) {
     const v = clipBdRate(c, "psnr");
     if (!(v > 0)) bad.push(`${c.name}: BD-rate ${v}%`);
   }
 });
+await clipsCase("clips, 10-bit against 8-bit", "--output-depth 10", (r, bad) => {
+  // Deciding with more precision changes details, not the quality a CRF stands for.
+  for (const c of r.clips) for (const { rate, a, b } of c.points) {
+    if (Math.abs(a.qp - b!.qp) > 1.5 || Math.abs(a.psnr[0] - b!.psnr[0]) > 1) bad.push(`${c.name} ${rate}: QP ${a.qp} and ${b!.qp}, PSNR ${a.psnr[0]} and ${b!.psnr[0]}`);
+  }
+  if (r.configs.map((c) => c.settings["bit depth"]).join() !== "8,10") bad.push("the bit depths are not among the settings");
+}, [clips[0], await deep(clips[0])]);
+await clipsCase("clips, 10-bit without B-frames", "--output-depth 10 --bframes 0", () => {}, [clips[0], await deep(clips[0])]);
 if (!only || "clips, bd-rate".includes(only)) {
   // By hand: a constant factor on the rate is that factor, whatever the curve; without a common range there is no answer.
   const curve = [[100, 30], [210, 33.1], [450, 36], [1000, 38.7]] as [number, number][];
@@ -394,6 +452,12 @@ if (!only || "clips, bd-rate".includes(only)) {
   const ok = Math.abs(times(1)) < 1e-9 && Math.abs(times(0.9) + 10) < 1e-6 && Math.abs(times(1.25) - 25) < 1e-6 && Number.isNaN(apart);
   console.log(`${ok ? "ok  " : "FAIL"}  clips, bd-rate`);
   if (!ok) failures++;
+}
+if (!only || "page".includes(only)) {
+  // The bundler has a parser of its own, which can refuse what the type checker accepts.
+  const error = await buildPage().then(() => "", (e) => (e as Error).message);
+  console.log(`${error ? `FAIL  page: ${error}` : "ok    page"}`);
+  if (error) failures++;
 }
 
 await Deno.remove(tmp, { recursive: true });

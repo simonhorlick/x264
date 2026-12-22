@@ -32,7 +32,7 @@ const source = sourcePath ? new Y4m(Deno.readFileSync(sourcePath)) : null;
 if (source && (source.width !== a.sps!.width || source.height !== a.sps!.height)) fail(`source is ${source.width}x${source.height}`);
 const recon = source ? [new Reconstructor(a), new Reconstructor(b)] : [];
 
-const kinds = DIFF_KINDS.slice(1);
+const kinds = DIFF_KINDS.slice(1), depths = [a, b].map((s) => s.sps!.bitDepth);
 const frames = Math.min(a.pics.length, b.pics.length), n = a.sps!.mbW * a.sps!.mbH;
 if (a.pics.length !== b.pics.length) console.log(`A has ${a.pics.length} frames and B ${b.pics.length}; comparing the first ${frames}`);
 if (!quiet) {
@@ -53,12 +53,12 @@ for (let f = 0; f < frames; f++) {
   blocks.sort((p, q) => Math.abs(q.d) - Math.abs(p.d));
   blocks.length = Math.min(blocks.length, top);
   let quality = "";
-  const src = source?.frame(f);
-  if (src) {
+  if (source && f < source.count) {
     recon.forEach((r, i) => {
+      const src = source.frame(f, depths[i])!;
       const [luma] = frameSsd(r.picture([a, b][i].order[f]), src, a.sps!);
       ssd[i] += luma;
-      quality += psnr(luma, a.sps!.width * a.sps!.height).toFixed(3).padStart(9);
+      quality += psnr(luma, a.sps!.width * a.sps!.height, depths[i]).toFixed(3).padStart(9);
     });
   }
   if (!quiet) {
@@ -71,12 +71,13 @@ for (let f = 0; f < frames; f++) {
 
 const [ba, bb] = [a, b].map((s) => s.order.slice(0, frames).reduce((t, i) => t + s.pics[i].bytes, 0));
 console.log(`\ntotal ${ba} and ${bb} bytes, ${bb >= ba ? "+" : ""}${((bb / ba - 1) * 100).toFixed(2)}%` +
-  (source ? `; luma PSNR ${ssd.map((s) => psnr(s, a.sps!.width * a.sps!.height * frames).toFixed(3)).join(" and ")}` : ""));
+  (source ? `; luma PSNR ${ssd.map((s, i) => psnr(s, a.sps!.width * a.sps!.height * frames, depths[i]).toFixed(3)).join(" and ")}` : ""));
 console.log(`blocks: ${DIFF_KINDS.map((k, i) => `${k} ${(totals[i] / (n * frames) * 100).toFixed(2)}%`).join(", ")}`);
 if (first) {
   const x = first.mb % a.sps!.mbW, y = (first.mb / a.sps!.mbW) | 0;
   console.log(`first difference in coding order: frame ${first.f} (coded ${first.coded}) block ${x},${y}, ${DIFF_KINDS[first.kind]}`);
 }
+if (depths[0] !== depths[1]) console.log(`setting bit depth: ${depths[0]} -> ${depths[1]}`);
 if (a.x264 && b.x264) {
   for (const o of diffOptions(a.x264.options, b.x264.options)) console.log(`setting ${o.name}: ${o.a ?? "not set"} -> ${o.b ?? "not set"}`);
 }

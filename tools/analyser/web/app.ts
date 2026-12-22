@@ -1,6 +1,7 @@
 // The page: loads files, keeps track of what is shown, and connects the parts.
 import { anchorOf, Clip, Results, RESULTS_VERSION } from "../src/clips.ts";
 import { DIFF_KINDS, DIFF_LABELS, incomparable } from "../src/diff.ts";
+import type { Samples } from "../src/pic.ts";
 import { Planes } from "../src/recon.ts";
 import { FrameSummary, GROUPS } from "../src/summary.ts";
 import { Client, Closed } from "./client.ts";
@@ -562,8 +563,8 @@ function valuesOf(s: Side, key: string): Float32Array | null {
   if (key === "ab") {
     const [a, b] = state.sides.map((x) => x.pixels?.out);
     if (!a || !b) return null;
-    const sum = new Float32Array(v.pic.n);
-    for (let y = 0, i = 0; y < a.h; y++) for (let x = 0; x < a.w; x++, i++) sum[(y >> 4) * v.pic.mbW + (x >> 4)] += (a.y[i] - b.y[i]) ** 2 / 256;
+    const sum = new Float32Array(v.pic.n), p = 1 / (1 << (a.depth - 8)), q = 1 / (1 << (b.depth - 8));
+    for (let y = 0, i = 0; y < a.h; y++) for (let x = 0; x < a.w; x++, i++) sum[(y >> 4) * v.pic.mbW + (x >> 4)] += (a.y[i] * p - b.y[i] * q) ** 2 / 256;
     return sum;
   }
   return v.trace?.layers.find((l) => l.layer.key === key)?.values ?? null;
@@ -711,11 +712,11 @@ function reference(s: Side, id: number): Planes | null {
 /** Draw a crop; samples outside the picture repeat its edge, as they do for motion compensation. */
 function paintThumb(cv: HTMLCanvasElement, t: Thumb, p: Planes, minus: Planes | null) {
   const crop = (q: Planes): Planes => {
-    const cut = (a: Uint8Array, w: number, h: number, x0: number, y0: number, cw: number, ch: number) =>
-      Uint8Array.from({ length: cw * ch }, (_, i) => a[Math.max(0, Math.min(h - 1, y0 + Math.floor(i / cw))) * w + Math.max(0, Math.min(w - 1, x0 + i % cw))]);
+    const cut = (a: Samples, w: number, h: number, x0: number, y0: number, cw: number, ch: number) =>
+      Uint16Array.from({ length: cw * ch }, (_, i) => a[Math.max(0, Math.min(h - 1, y0 + Math.floor(i / cw))) * w + Math.max(0, Math.min(w - 1, x0 + i % cw))]);
     const x = t.x & ~1, y = t.y & ~1, w = t.w + 2 & ~1, h = t.h + 2 & ~1, cx = x >> 1, cy = y >> 1;
     return Object.assign(Object.create(Planes.prototype), {
-      w, h, y: cut(q.y, q.w, q.h, x, y, w, h), u: cut(q.u, q.w >> 1, q.h >> 1, cx, cy, w >> 1, h >> 1), v: cut(q.v, q.w >> 1, q.h >> 1, cx, cy, w >> 1, h >> 1),
+      w, h, depth: q.depth, y: cut(q.y, q.w, q.h, x, y, w, h), u: cut(q.u, q.w >> 1, q.h >> 1, cx, cy, w >> 1, h >> 1), v: cut(q.v, q.w >> 1, q.h >> 1, cx, cy, w >> 1, h >> 1),
     });
   };
   const a = crop(p), tmp = document.createElement("canvas"), g = tmp.getContext("2d")!, dpr = window.devicePixelRatio || 1, N = Math.round(96 * dpr), z = N / t.w;

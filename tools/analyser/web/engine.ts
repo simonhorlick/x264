@@ -8,7 +8,7 @@ import type { WeightTable } from "../src/slice.ts";
 import { Overhead, Stream } from "../src/stream.ts";
 import { FrameSummary, summarise } from "../src/summary.ts";
 import { LookMb, MbAnalysis, Trace, TraceFrame } from "../src/trace.ts";
-import { ByteSource, frameSsd, mbSsd, psnr, Y4m } from "../src/y4m.ts";
+import { ByteSource, errorScale, frameSsd, mbSsd, psnr, Y4m } from "../src/y4m.ts";
 import { Layer, traceLayers } from "./layers.ts";
 
 export interface PicHead {
@@ -30,6 +30,7 @@ export interface StreamIndex {
   mbW: number;
   mbH: number;
   crop: [number, number, number, number];
+  bitDepth: number;
   fps: [number, number] | null;
   profile: number;
   level: number;
@@ -88,7 +89,7 @@ export interface PixelView {
   pred: Planes | null;
   pre: Planes | null;
   source: Planes | null;
-  /** Mean squared luma error per macroblock against the source. */
+  /** Mean squared luma error per macroblock against the source, in steps of 8 bits. */
   mse: Float32Array | null;
 }
 
@@ -96,7 +97,7 @@ export interface MbView {
   id: number;
   mb: number;
   elements: SyntaxElement[];
-  coef: Int16Array;
+  coef: Int16Array | Int32Array;
   look: LookMb | null;
   analysis: MbAnalysis | null;
   /** x264's own size estimate in bits. */
@@ -161,7 +162,7 @@ export class Engine {
   private pixelToken = 0;
   private scanning: Promise<void> = Promise.resolve();
   /** Syntax elements and coefficients of the blocks last looked at. */
-  private detail: { id: number; chunk: number; elements: Map<number, SyntaxElement[]>; coef: Int16Array } | null = null;
+  private detail: { id: number; chunk: number; elements: Map<number, SyntaxElement[]>; coef: Int16Array | Int32Array } | null = null;
 
   constructor(private readonly emit: Emit) {}
 
@@ -171,7 +172,7 @@ export class Engine {
     if (!s.pics.length) throw new Error("the stream holds no pictures");
     this.recon = new Reconstructor(s);
     return {
-      size: s.data.length, width: sps.width, height: sps.height, mbW: sps.mbW, mbH: sps.mbH, crop: sps.crop, fps: sps.fps ?? null,
+      size: s.data.length, width: sps.width, height: sps.height, mbW: sps.mbW, mbH: sps.mbH, crop: sps.crop, bitDepth: sps.bitDepth, fps: sps.fps ?? null,
       profile: sps.profile, level: sps.level, cabac: s.pics[0].slices[0].pps.cabac, refs: sps.numRefFrames, x264: s.x264,
       pics: s.pics.map((p) => this.head(p.id)), order: s.order,
     };
@@ -245,8 +246,8 @@ export class Engine {
         t0 = performance.now();
       }
     }
-    const r = this.recon.detail(id), source = this.y4m?.frame(this.displayOf(id)) ?? null;
-    const mse = source && Float32Array.from({ length: source.w * source.h >> 8 }, (_, mb) => mbSsd(r.out, source, mb)[0] / 256);
+    const r = this.recon.detail(id), source = this.y4m?.frame(this.displayOf(id), r.out.depth) ?? null, scale = errorScale(r.out.depth) / 256;
+    const mse = source && Float32Array.from({ length: source.w * source.h >> 8 }, (_, mb) => mbSsd(r.out, source, mb)[0] * scale);
     return { id, ...r, source, mse };
   }
 
@@ -278,7 +279,7 @@ export class Engine {
   }
 
   async trace(data: Blob | Uint8Array): Promise<TraceIndex> {
-    const t = new Trace(await bytesOf(data)), pics = this.stream.pics;
+    const t = new Trace(await bytesOf(data), this.stream.sps!.bitDepth), pics = this.stream.pics;
     if (t.frames.length !== pics.length) throw new Error(`the trace has ${t.frames.length} frames, the stream ${pics.length}`);
     const bad = t.frames.findIndex((f, i) => f.size !== pics[i].bytes || f.poc !== pics[i].poc);
     if (bad >= 0) throw new Error(`the trace is of another encode: frame ${pics[bad].display} has a different size or position`);
@@ -309,11 +310,11 @@ export class Engine {
     for (const p of this.stream.pics) {
       await breathe();
       if (token !== this.qualityToken) return;
-      const src = y.frame(p.display);
+      const src = y.frame(p.display, sps.bitDepth);
       if (!src) continue;
       try {
         const [luma, chroma] = frameSsd(this.recon.picture(p.id), src, sps);
-        this.emit("quality", [{ id: p.id, luma: psnr(luma, n), chroma: psnr(chroma, n / 2) }]);
+        this.emit("quality", [{ id: p.id, luma: psnr(luma, n, sps.bitDepth), chroma: psnr(chroma, n / 2, sps.bitDepth) }]);
       } catch {
         // The scan already reported the frame as broken.
       }
