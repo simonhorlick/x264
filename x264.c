@@ -954,7 +954,7 @@ static void help( x264_param_t *defaults, int longhelp )
     H2( "      --opencl-clbin <string> Specify path of compiled OpenCL kernel cache\n" );
     H2( "      --opencl-device <integer> Specify OpenCL device ordinal\n" );
     H2( "      --dump-yuv <string>     Save reconstructed frames\n" );
-    H2( "      --dump-trace <string>   Save the encoder's decisions to a file\n" );
+    H2( "      --dump-trace <string>   Save the encoder's decisions for tools/analyser\n" );
     H2( "      --sps-id <integer>      Set SPS and PPS id numbers [%d]\n", defaults->i_sps_id );
     H2( "      --aud                   Use access unit delimiters\n" );
     H2( "      --force-cfr             Force constant framerate timestamp generation\n" );

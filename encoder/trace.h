@@ -25,7 +25,7 @@
 #define X264_ENCODER_TRACE_H
 
 /* --dump-trace writes a sidecar file describing what the encoder decided, for
- * a stream analyser. It never changes the bitstream.
+ * tools/analyser. It never changes the bitstream.
  *
  * The file is little-endian. It starts with
  *     char     magic[8]       "X264TRC" and a version byte
