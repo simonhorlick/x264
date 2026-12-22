@@ -159,6 +159,16 @@ static inline int ssd_mb( x264_t *h )
     return i_ssd;
 }
 
+/* The cost of mb_skip_flag in 1/256 bit. */
+static ALWAYS_INLINE int mb_skip_flag_bits( x264_t *h, int b_skip )
+{
+    /* CAVLC codes the number of skipped mbs instead. */
+    if( !h->param.b_cabac || h->sh.i_type == SLICE_TYPE_I )
+        return b_skip ? 256 : 0;
+    int ctx = h->mb.cache.i_neighbour_skip + (h->sh.i_type == SLICE_TYPE_P ? 11 : 24);
+    return x264_cabac_entropy[h->cabac.state[ctx] ^ b_skip];
+}
+
 static int rd_cost_mb( x264_t *h, int i_lambda2 )
 {
     int b_transform_bak = h->mb.b_transform_8x8;
@@ -175,14 +185,14 @@ static int rd_cost_mb( x264_t *h, int i_lambda2 )
 
     if( IS_SKIP( h->mb.i_type ) )
     {
-        i_bits = (1 * i_lambda2 + 128) >> 8;
+        i_bits = ( (uint64_t)mb_skip_flag_bits( h, 1 ) * i_lambda2 + 32768 ) >> 16;
     }
     else if( h->param.b_cabac )
     {
         x264_cabac_t cabac_tmp;
         COPY_CABAC;
         macroblock_size_cabac( h, &cabac_tmp );
-        i_bits = ( (uint64_t)cabac_tmp.f8_bits_encoded * i_lambda2 + 32768 ) >> 16;
+        i_bits = ( (uint64_t)(cabac_tmp.f8_bits_encoded + mb_skip_flag_bits( h, 0 )) * i_lambda2 + 32768 ) >> 16;
     }
     else
     {
