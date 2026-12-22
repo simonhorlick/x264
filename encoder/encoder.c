@@ -1163,6 +1163,19 @@ static int validate_parameters( x264_t *h, int b_open )
         (h->mb.b_lossless || h->param.analyse.i_subpel_refine <= 1) )
         h->param.analyse.i_me_method = X264_ME_ESA;
     h->param.analyse.b_mixed_references = h->param.analyse.b_mixed_references && h->param.i_frame_reference > 1;
+    if( h->param.analyse.b_mv_trellis )
+    {
+        if( PARAM_INTERLACED || h->mb.b_lossless )
+        {
+            x264_log( h, X264_LOG_WARNING, "mv-trellis is not compatible with %s\n", PARAM_INTERLACED ? "interlaced coding" : "lossless" );
+            h->param.analyse.b_mv_trellis = 0;
+        }
+        else if( h->param.analyse.i_subpel_refine < 6 )
+        {
+            x264_log( h, X264_LOG_WARNING, "mv-trellis requires subme >= 6\n" );
+            h->param.analyse.b_mv_trellis = 0;
+        }
+    }
     h->param.analyse.inter &= X264_ANALYSE_PSUB16x16|X264_ANALYSE_PSUB8x8|X264_ANALYSE_BSUB16x16|
                               X264_ANALYSE_I4x4|X264_ANALYSE_I8x8;
     h->param.analyse.intra &= X264_ANALYSE_I4x4|X264_ANALYSE_I8x8;
@@ -1397,6 +1410,7 @@ static int validate_parameters( x264_t *h, int b_open )
     BOOLIFY( analyse.b_weighted_bipred );
     BOOLIFY( analyse.b_chroma_me );
     BOOLIFY( analyse.b_mixed_references );
+    BOOLIFY( analyse.b_mv_trellis );
     BOOLIFY( analyse.b_frame_lambda );
     BOOLIFY( analyse.b_fast_pskip );
     BOOLIFY( analyse.b_dct_decimate );
@@ -1809,7 +1823,8 @@ x264_t *x264_encoder_open( x264_param_t *param, void *api )
         goto fail;
 
     for( int i = 0; i < h->param.i_threads; i++ )
-        if( x264_macroblock_thread_allocate( h->thread[i], 0 ) < 0 )
+        if( x264_macroblock_thread_allocate( h->thread[i], 0 ) < 0 ||
+            (h->param.analyse.b_mv_trellis && x264_mvtrellis_new( h->thread[i] ) < 0) )
             goto fail;
 
     if( x264_ratecontrol_new( h ) < 0 )
@@ -1905,6 +1920,8 @@ static int encoder_try_reconfig( x264_t *h, x264_param_t *param, int *rc_reconfi
         COPY( analyse.i_me_method );
     if( h->param.analyse.i_me_method >= X264_ME_ESA && !h->frames.b_have_sub8x8_esa )
         h->param.analyse.inter &= ~X264_ANALYSE_PSUB8x8;
+    if( h->thread[0]->mvtrellis )
+        COPY( analyse.b_mv_trellis );
     if( h->pps->b_transform_8x8_mode )
         COPY( analyse.b_transform_8x8 );
     if( h->frames.i_max_ref1 > 1 )
@@ -4580,6 +4597,7 @@ void    x264_encoder_close  ( x264_t *h )
             x264_macroblock_cache_free( h->thread[i] );
         }
         x264_macroblock_thread_free( h->thread[i], 0 );
+        x264_mvtrellis_delete( h->thread[i] );
         x264_free( h->thread[i]->out.p_bitstream );
         x264_free( h->thread[i]->out.nal );
         x264_pthread_mutex_destroy( &h->thread[i]->mutex );

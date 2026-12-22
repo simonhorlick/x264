@@ -421,6 +421,7 @@ typedef struct x264_param_t
         int          i_subpel_refine; /* subpixel motion estimation quality */
         int          b_chroma_me; /* chroma ME for subpel and mode decision in P-frames */
         int          b_mixed_references; /* allow each mb partition to have its own reference number */
+        int          b_mv_trellis; /* account for the effect of each mv on the cost of later mvs; requires subme>=6 */
         int          b_frame_lambda; /* adapt lambda to how much a frame is referenced by others; requires mbtree */
         int          i_trellis;  /* trellis RD quantization */
         int          b_fast_pskip; /* early SKIP detection on P-frames */

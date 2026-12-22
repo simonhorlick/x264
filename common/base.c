@@ -725,6 +725,7 @@ REALIGN_STACK void x264_param_apply_fastfirstpass( x264_param_t *param )
         param->analyse.i_me_method = X264_ME_DIA;
         param->analyse.i_subpel_refine = X264_MIN( 2, param->analyse.i_subpel_refine );
         param->analyse.i_trellis = 0;
+        param->analyse.b_mv_trellis = 0;
         param->analyse.b_fast_pskip = 1;
     }
 }
@@ -1293,6 +1294,8 @@ REALIGN_STACK int x264_param_parse( x264_param_t *p, const char *name, const cha
         p->analyse.b_chroma_me = atobool(value);
     OPT("mixed-refs")
         p->analyse.b_mixed_references = atobool(value);
+    OPT("mv-trellis")
+        p->analyse.b_mv_trellis = atobool(value);
     OPT("frame-lambda")
         p->analyse.b_frame_lambda = atobool(value);
     OPT("trellis")
@@ -1458,6 +1461,8 @@ char *x264_param2string( x264_param_t *p, int b_res )
     if( p->analyse.b_psy )
         s += sprintf( s, " psy_rd=%.2f:%.2f", p->analyse.f_psy_rd, p->analyse.f_psy_trellis );
     s += sprintf( s, " mixed_ref=%d", p->analyse.b_mixed_references );
+    if( p->analyse.b_mv_trellis )
+        s += sprintf( s, " mv_trellis=%d", p->analyse.b_mv_trellis );
     if( p->analyse.b_frame_lambda )
         s += sprintf( s, " frame_lambda=%d", p->analyse.b_frame_lambda );
     s += sprintf( s, " me_range=%d", p->analyse.i_me_range );
