@@ -676,6 +676,11 @@ struct x264_t
         int ref_blind_dupe; /* The index of the blind reference frame duplicate. */
         int8_t deblock_ref_table[X264_REF_MAX*2+2];
 #define deblock_ref_table(x) h->mb.deblock_ref_table[(x)+2]
+
+        /* nlme: the lookahead's vectors towards ref 0 of each list, and the frame's pan */
+        int16_t (*nlme_mvs[2])[2];
+        int     b_nlme_pan[2];
+        ALIGNED_4( int16_t nlme_pan_mv[2][2] );
     } mb;
 
     /* rate control encoding only */

@@ -44,7 +44,7 @@ void x264_weights_analyse( x264_t *h, x264_frame_t *fenc, x264_frame_t *ref, int
 
 static void lowres_context_init( x264_t *h, x264_mb_analysis_t *a )
 {
-    a->i_qp = a->i_mv_qp = X264_LOOKAHEAD_QP;
+    a->i_qp = X264_LOOKAHEAD_QP;
     a->i_lambda = x264_lambda_tab[ a->i_qp ];
     mb_analyse_load_costs( h, a );
     if( h->param.analyse.i_subpel_refine > 1 )
@@ -820,7 +820,7 @@ static void slicetype_slice_cost( x264_slicetype_slice_t *s )
 
     /* The edge mbs seem to reduce the predictive quality of the
      * whole frame's score, but are needed for a spatial distribution. */
-    /* nlme reads the vectors of every macroblock, and seeds along the top row. */
+    /* nlme reads the vectors of every macroblock. */
     int do_edges = h->param.rc.b_mb_tree || h->param.rc.i_vbv_buffer_size || h->param.analyse.b_nlme ||
                    h->mb.i_mb_width <= 2 || h->mb.i_mb_height <= 2;
 
@@ -1897,8 +1897,9 @@ void x264_slicetype_decide( x264_t *h )
         brefs++;
     }
 
-    /* calculate the frame costs ahead of time for x264_rc_analyse_slice while we still have lowres */
-    if( h->param.rc.i_rc_method != X264_RC_CQP )
+    /* calculate the frame costs ahead of time for x264_rc_analyse_slice while we still have lowres,
+     * and make sure that nlme has the vectors of every frame */
+    if( h->param.rc.i_rc_method != X264_RC_CQP || h->param.analyse.b_nlme )
     {
         x264_mb_analysis_t a;
         int p0, p1, b;
@@ -1915,8 +1916,7 @@ void x264_slicetype_decide( x264_t *h )
 
         slicetype_frame_cost( h, &a, frames, p0, p1, b );
 
-        /* nlme needs the B-frames' motion, which a second pass has not searched yet. */
-        if( (p0 != p1 || bframes) && (h->param.rc.i_vbv_buffer_size || (h->param.analyse.b_nlme && h->param.rc.b_stat_read)) )
+        if( (p0 != p1 || bframes) && (h->param.rc.i_vbv_buffer_size || h->param.analyse.b_nlme) )
         {
             /* We need the intra costs for row SATDs. */
             slicetype_frame_cost( h, &a, frames, b, b, b );

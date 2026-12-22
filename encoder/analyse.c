@@ -119,11 +119,10 @@ typedef struct
     int b_early_terminate;
 
     /* non-local motion estimation, see nlme.c */
-    int i_mv_qp;        /* qp whose lambda prices mvs and refs */
-    int i_lambda2_copy; /* RD lambda for macroblocks in the copy regime */
-    int b_nlme_rd;      /* the parts of nlme that work on RD mode decision are active */
-    int b_nlme_seeded;  /* this macroblock carries a seed: its vectors must stay as chosen */
-    int b_copy_regime;
+    int b_nlme_rd;      /* nlme takes part in RD mode decision */
+    int b_nlme_final;   /* nlme chose vectors that aren't the search's: don't refine them */
+    int b_copy_regime;  /* P-frames: no residual expected, nlme decides */
+    int i_mv_qp;        /* P-frames: qp whose lambda prices motion */
 
 } x264_mb_analysis_t;
 
@@ -256,25 +255,16 @@ void x264_analyse_weight_frame( x264_t *h, int end )
 /* initialize an array of lambda*nbits for all possible mvs */
 static void mb_analyse_load_costs( x264_t *h, x264_mb_analysis_t *a )
 {
-    a->p_cost_mv = h->cost_mv[a->i_mv_qp];
-    a->p_cost_ref[0] = h->cost_table->ref[a->i_mv_qp][x264_clip3(h->sh.i_num_ref_idx_l0_active-1,0,2)];
-    a->p_cost_ref[1] = h->cost_table->ref[a->i_mv_qp][x264_clip3(h->sh.i_num_ref_idx_l1_active-1,0,2)];
+    a->p_cost_mv = h->cost_mv[a->i_qp];
+    a->p_cost_ref[0] = h->cost_table->ref[a->i_qp][x264_clip3(h->sh.i_num_ref_idx_l0_active-1,0,2)];
+    a->p_cost_ref[1] = h->cost_table->ref[a->i_qp][x264_clip3(h->sh.i_num_ref_idx_l1_active-1,0,2)];
 }
 
 static void mb_analyse_init_qp( x264_t *h, x264_mb_analysis_t *a, int qp )
 {
     int effective_chroma_qp = h->chroma_qp_table[SPEC_QP(qp)] + X264_MAX( qp - QP_MAX_SPEC, 0 );
-    int mv_qp = qp;
+    a->i_lambda = x264_lambda_tab[qp];
     a->i_lambda2 = x264_lambda2_tab[qp];
-    a->i_lambda2_copy = a->i_lambda2;
-    if( h->param.analyse.b_nlme && h->sh.i_type == SLICE_TYPE_P )
-    {
-        mv_qp = X264_MAX( qp - nlme_qp_offset( h ), X264_MIN( h->param.rc.i_qp_min, QP_MAX_SPEC ) );
-        /* psy-RD already spends extra bits on these macroblocks to keep their detail */
-        if( a->b_nlme_rd && !h->mb.i_psy_rd )
-            a->i_lambda2_copy = x264_lambda2_tab[mv_qp];
-    }
-    a->i_lambda = x264_lambda_tab[mv_qp];
 
     h->mb.b_trellis = h->param.analyse.i_trellis > 1 && a->i_mbrd;
     if( h->param.analyse.i_trellis )
@@ -284,7 +274,7 @@ static void mb_analyse_init_qp( x264_t *h, x264_mb_analysis_t *a, int qp )
         h->mb.i_trellis_lambda2[1][0] = x264_trellis_lambda2_tab[0][effective_chroma_qp];
         h->mb.i_trellis_lambda2[1][1] = x264_trellis_lambda2_tab[1][effective_chroma_qp];
     }
-    h->mb.i_psy_rd_lambda = x264_lambda_tab[qp];
+    h->mb.i_psy_rd_lambda = a->i_lambda;
     /* Adjusting chroma lambda based on QP offset hurts PSNR but improves visual quality. */
     int chroma_offset_idx = X264_MIN( qp-effective_chroma_qp+12, MAX_CHROMA_LAMBDA_OFFSET );
     h->mb.i_chroma_lambda2_offset = h->param.analyse.b_psy ? x264_chroma_lambda2_offset_tab[chroma_offset_idx] : 256;
@@ -306,7 +296,6 @@ static void mb_analyse_init_qp( x264_t *h, x264_mb_analysis_t *a, int qp )
     }
 
     a->i_qp = h->mb.i_qp = qp;
-    a->i_mv_qp = X264_MIN( mv_qp, qp );
     h->mb.i_chroma_qp = h->chroma_qp_table[qp];
 }
 
@@ -320,12 +309,13 @@ static void mb_analyse_init( x264_t *h, x264_mb_analysis_t *a, int qp )
     a->i_mbrd = (subme>=6) + (subme>=8) + (h->param.analyse.i_subpel_refine>=10);
     h->mb.b_deblock_rdo = h->param.analyse.i_subpel_refine >= 9 && h->sh.i_disable_deblocking_filter_idc != 1;
     a->b_early_terminate = h->param.analyse.i_subpel_refine < 11;
-    a->b_nlme_rd = h->param.analyse.b_nlme && h->sh.i_type != SLICE_TYPE_I && a->i_mbrd &&
-                   !PARAM_INTERLACED && !h->param.b_sliced_threads;
+    a->b_nlme_rd = h->param.analyse.b_nlme && a->i_mbrd && !PARAM_INTERLACED && !h->param.b_sliced_threads &&
+                   (h->sh.i_type == SLICE_TYPE_P || h->sh.b_direct_spatial_mv_pred);
     a->b_copy_regime = 0;
-    a->b_nlme_seeded = 0;
+    a->b_nlme_final = 0;
 
     mb_analyse_init_qp( h, a, qp );
+    a->i_mv_qp = qp;
 
     h->mb.b_transform_8x8 = 0;
 
@@ -1343,17 +1333,17 @@ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
     {
         int satd = a->l0.me16x16.cost - a->l0.me16x16.cost_mv - a->l0.me16x16.i_ref_cost;
         a->b_copy_regime = satd < NLME_COPY_THRESH * x264_lambda_tab[h->mb.i_qp];
-        if( a->b_copy_regime )
-            a->i_lambda2 = a->i_lambda2_copy;
+        /* psy-RD already spends bits here */
+        if( a->b_copy_regime && !h->mb.i_psy_rd )
+            a->i_lambda2 = x264_lambda2_tab[a->i_mv_qp];
     }
 
     h->mb.i_type = P_L0;
     if( a->i_mbrd )
     {
         mb_init_fenc_cache( h, a->i_mbrd >= 2 || h->param.analyse.inter & X264_ANALYSE_PSUB8x8 );
-        /* nlme: a skip that would be static in a moving frame has to go through nlme_arbitrate */
         if( a->l0.me16x16.i_ref == 0 && M32( a->l0.me16x16.mv ) == M32( h->mb.cache.pskip_mv ) && !a->b_force_intra &&
-            !(a->b_copy_regime && nlme_static_penalty( h, a, 0, h->mb.cache.pskip_mv )) )
+            !(a->b_copy_regime && nlme_skip_breaks_pan( h, a )) )
         {
             h->mb.i_partition = D_16x16;
             x264_macroblock_cache_mv_ptr( h, 0, 0, 4, 4, 0, a->l0.me16x16.mv );
@@ -3031,14 +3021,11 @@ intra_analysis:
             /* If the current macroblock is off the frame, just skip it. */
             if( HAVE_INTERLACED && !MB_INTERLACED && h->mb.i_mb_y * 16 >= h->param.i_height && !skip_invalid )
                 b_skip = 1;
-            /* Fast P_SKIP detection */
-            else if( h->param.analyse.b_fast_pskip )
+            /* Fast P_SKIP detection, unless it's left to nlme_decide_p */
+            else if( h->param.analyse.b_fast_pskip && !analysis.b_nlme_rd )
             {
                 if( skip_invalid )
                     // FIXME don't need to check this if the reference frame is done
-                    {}
-                else if( analysis.b_nlme_rd )
-                    /* Early skip is the greedy shortcut; with nlme, skip is decided by nlme_arbitrate. */
                     {}
                 else if( h->param.analyse.i_subpel_refine >= 3 )
                     analysis.b_try_skip = 1;
@@ -3070,6 +3057,8 @@ skip_analysis:
             int i_satd_inter, i_satd_intra;
 
             mb_analyse_load_costs( h, &analysis );
+            if( h->param.analyse.b_nlme )
+                nlme_lower_lambda( h, &analysis );
 
             mb_analyse_inter_p16x16( h, &analysis );
 
@@ -3261,13 +3250,8 @@ skip_analysis:
 
             h->mb.i_type = i_type;
 
-            int b_nlme_changed = 0;
-            if( analysis.b_copy_regime && !analysis.b_force_intra && i_type != I_PCM )
-            {
-                b_nlme_changed = nlme_arbitrate( h, &analysis, &i_cost );
-                i_type = h->mb.i_type;
-                i_partition = h->mb.i_partition;
-            }
+            if( analysis.b_copy_regime )
+                nlme_decide_p( h, &analysis, &i_type, &i_partition, &i_cost );
 
             if( analysis.b_force_intra && !IS_INTRA(i_type) )
             {
@@ -3287,7 +3271,7 @@ skip_analysis:
                 goto intra_analysis;
             }
 
-            if( analysis.i_mbrd >= 2 && h->mb.i_type != I_PCM && !b_nlme_changed )
+            if( analysis.i_mbrd >= 2 && h->mb.i_type != I_PCM && !analysis.b_nlme_final )
             {
                 if( IS_INTRA( h->mb.i_type ) )
                 {
@@ -3391,10 +3375,8 @@ skip_analysis:
             {
                 i_bskip_cost = ssd_mb( h );
                 /* 6 = minimum cavlc cost of a non-skipped MB */
-                b_skip = h->mb.b_skip_mc = i_bskip_cost <= ((6 * analysis.i_lambda2 + 128) >> 8);
-                /* a mis-seeded macroblock must reach nlme_b_arbitrate */
-                if( b_skip && nlme_b_misseeded( h, &analysis ) )
-                    b_skip = h->mb.b_skip_mc = 0;
+                b_skip = h->mb.b_skip_mc = i_bskip_cost <= ((6 * analysis.i_lambda2 + 128) >> 8) &&
+                                           !nlme_skip_breaks_pan( h, &analysis );
                 i_bskip_cost -= nlme_bskip_flag_credit( h, &analysis, i_bskip_cost );
             }
             else if( !h->mb.b_direct_auto_write )
@@ -3452,7 +3434,7 @@ skip_analysis:
             if( analysis.i_mbrd && analysis.b_early_terminate && analysis.i_cost16x16direct <= i_cost * 33/32 )
             {
                 mb_analyse_b_rd( h, &analysis, i_cost );
-                if( !nlme_b_misseeded( h, &analysis ) &&
+                if( !nlme_skip_breaks_pan( h, &analysis ) &&
                     i_bskip_cost < analysis.i_rd16x16direct &&
                     i_bskip_cost < analysis.i_rd16x16bi &&
                     i_bskip_cost < analysis.l0.i_rd16x16 &&
@@ -3633,8 +3615,8 @@ skip_analysis:
                 COPY3_IF_LT( i_cost, analysis.i_rd8x16bi, i_type, analysis.i_mb_type8x16, i_partition, D_8x16 );
                 COPY3_IF_LT( i_cost, analysis.i_rd8x8bi, i_type, B_8x8, i_partition, D_8x8 );
 
-                if( analysis.b_nlme_rd && nlme_b_arbitrate( h, &analysis, &i_type, &i_cost, i_partition, i_bskip_cost ) )
-                    i_partition = D_16x16;
+                if( analysis.b_nlme_rd )
+                    nlme_decide_b( h, &analysis, &i_type, &i_partition, &i_cost, i_bskip_cost );
 
                 h->mb.i_type = i_type;
                 h->mb.i_partition = i_partition;
@@ -3675,10 +3657,10 @@ skip_analysis:
 
             if( analysis.i_mbrd >= 2 && IS_INTRA( i_type ) && i_type != I_PCM )
                 intra_rd_refine( h, &analysis );
-            if( h->mb.i_subpel_refine >= 5 && !analysis.b_nlme_seeded )
+            if( h->mb.i_subpel_refine >= 5 && !analysis.b_nlme_final )
                 refine_bidir( h, &analysis );
 
-            if( analysis.i_mbrd >= 2 && i_type > B_DIRECT && i_type < B_SKIP && !analysis.b_nlme_seeded )
+            if( analysis.i_mbrd >= 2 && i_type > B_DIRECT && i_type < B_SKIP && !analysis.b_nlme_final )
             {
                 int i_biweight;
                 analyse_update_cache( h, &analysis );

@@ -565,6 +565,10 @@ int x264_macroblock_tree_read( x264_t *h, x264_frame_t *frame, float *quant_offs
             } while( i_type != i_type_actual );
         }
 
+        /* nlme compares the offsets with those of AQ alone, which aren't in the stats file */
+        if( h->param.analyse.b_nlme )
+            x264_adaptive_quant_frame( h, frame, quant_offsets );
+
         float *dst = rc->mbtree.rescale_enabled ? rc->mbtree.scale_buffer[0] : frame->f_qp_offset;
         h->mc.mbtree_fix8_unpack( dst, rc->mbtree.qp_buffer[rc->mbtree.qpbuf_pos], rc->mbtree.src_mb_count );
         if( rc->mbtree.rescale_enabled )

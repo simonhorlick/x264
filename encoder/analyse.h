@@ -33,6 +33,8 @@ int x264_analyse_init_costs( x264_t *h );
 void x264_analyse_free_costs( x264_t *h );
 #define x264_analyse_weight_frame x264_template(analyse_weight_frame)
 void x264_analyse_weight_frame( x264_t *h, int end );
+#define x264_nlme_frame_init x264_template(nlme_frame_init)
+void x264_nlme_frame_init( x264_t *h );
 #define x264_macroblock_analyse x264_template(macroblock_analyse)
 void x264_macroblock_analyse( x264_t *h );
 #define x264_slicetype_decide x264_template(slicetype_decide)

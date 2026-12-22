@@ -941,6 +941,7 @@ static int validate_parameters( x264_t *h, int b_open )
         h->param.analyse.i_chroma_qp_offset = 0;
         h->param.analyse.i_trellis = 0;
         h->param.analyse.b_fast_pskip = 0;
+        h->param.analyse.b_nlme = 0;
         h->param.analyse.i_noise_reduction = 0;
         h->param.analyse.b_psy = 0;
         h->param.i_bframe = 0;
@@ -1623,10 +1624,8 @@ x264_t *x264_encoder_open( x264_param_t *param, void *api )
           || h->param.i_scenecut_threshold
           || h->param.rc.b_mb_tree
           || h->param.analyse.i_weighted_pred );
-    /* nlme works from the lookahead's motion, also in a second pass */
-    h->frames.b_have_lowres |= h->param.rc.b_stat_read && (h->param.rc.i_vbv_buffer_size > 0 || h->param.analyse.b_nlme);
-    if( h->param.analyse.b_nlme && !h->frames.b_have_lowres )
-        x264_log( h, X264_LOG_WARNING, "nlme: no lookahead analysis with these settings, frame-level decisions are off\n" );
+    h->frames.b_have_lowres |= h->param.rc.b_stat_read && h->param.rc.i_vbv_buffer_size > 0;
+    h->frames.b_have_lowres |= h->param.analyse.b_nlme;
     h->frames.b_have_sub8x8_esa = !!(h->param.analyse.inter & X264_ANALYSE_PSUB8x8);
 
     h->frames.i_last_idr =
@@ -3586,11 +3585,6 @@ int     x264_encoder_encode( x264_t *h,
     /* build ref list 0/1 */
     reference_build_list( h, h->fdec->i_poc );
 
-    if( h->fdec->nlme_src && h->frames.b_have_lowres )
-        for( int y = 0; y < h->fenc->i_lines_lowres; y++ )
-            memcpy( h->fdec->nlme_src + y*h->fenc->i_width_lowres, h->fenc->lowres[0] + y*h->fenc->i_stride_lowres,
-                    h->fenc->i_width_lowres * SIZEOF_PIXEL );
-
     /* ---------------------- Write the bitstream -------------------------- */
     /* Init bitstream context */
     if( h->param.b_sliced_threads )
@@ -3886,6 +3880,9 @@ int     x264_encoder_encode( x264_t *h,
         x264_macroblock_bipred_init( h );
 
     weighted_pred_init( h );
+
+    if( h->param.analyse.b_nlme && h->sh.i_type != SLICE_TYPE_I )
+        x264_nlme_frame_init( h );
 
     if( i_nal_ref_idc != NAL_PRIORITY_DISPOSABLE )
         h->i_frame_num++;

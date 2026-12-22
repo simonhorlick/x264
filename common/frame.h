@@ -101,15 +101,6 @@ typedef struct x264_frame
     int16_t (*mv[2])[2];
     int16_t (*mv16x16)[2];
     int16_t (*lowres_mvs[2][X264_BFRAME_MAX+1])[2];
-    /* nlme: the frame's dominant lookahead motion per list, and whether to seed the
-     * direct-prediction cascade with it (see encoder/nlme.c) */
-    int     i_nlme_tag;         /* i_frame+1 once the fields below are valid for this frame */
-    int     b_nlme_seed;        /* -1: not decided yet */
-    int     i_nlme_seed_slice;  /* first mb of the slice b_nlme_seed was decided for */
-    int8_t  nlme_ref[2];        /* 0 if the list has a dominant motion, else -1 */
-    ALIGNED_4( int16_t nlme_mv[2][2] );
-    pixel   *nlme_src;          /* fdec only: copy of the source's lowres plane, so that frame-level
-                                 * estimates don't depend on how far reconstruction has got */
     uint8_t *field;
     uint8_t *effective_qp;
 

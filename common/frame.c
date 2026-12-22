@@ -190,10 +190,6 @@ static x264_frame_t *frame_new( x264_t *h, int b_fdec )
             frame->mv[1]  = NULL;
             frame->ref[1] = NULL;
         }
-        if( h->param.analyse.b_nlme && h->frames.b_have_lowres )
-            PREALLOC( frame->nlme_src, frame->i_width_lowres * frame->i_lines_lowres * SIZEOF_PIXEL );
-        else
-            frame->nlme_src = NULL;
         PREALLOC( frame->i_row_bits, i_lines/16 * sizeof(int) );
         PREALLOC( frame->f_row_qp, i_lines/16 * sizeof(float) );
         PREALLOC( frame->f_row_qscale, i_lines/16 * sizeof(float) );
