@@ -546,6 +546,9 @@ int x264_macroblock_tree_read( x264_t *h, x264_frame_t *frame, float *quant_offs
     if( rc->entry[frame->i_frame].kept_as_ref )
     {
         uint8_t i_type;
+        /* The stats only contain the sum of the offsets of AQ and mbtree. */
+        if( h->param.analyse.b_frame_lambda )
+            x264_adaptive_quant_frame( h, frame, quant_offsets );
         if( rc->mbtree.qpbuf_pos < 0 )
         {
             do
