@@ -27,6 +27,8 @@
 #ifndef X264_ENCODER_RATECONTROL_H
 #define X264_ENCODER_RATECONTROL_H
 
+#include "trace.h"
+
 /* Completely arbitrary.  Ratecontrol lowers relative quality at higher framerates
  * and the reverse at lower framerates; this serves as the center of the curve.
  * Halve all the values for frame-packed 3D to compensate for the "doubled"
@@ -83,5 +85,7 @@ void x264_threads_distribute_ratecontrol( x264_t *h );
 void x264_threads_merge_ratecontrol( x264_t *h );
 #define x264_hrd_fullness x264_template(hrd_fullness)
 void x264_hrd_fullness( x264_t *h );
+#define x264_ratecontrol_trace x264_template(ratecontrol_trace)
+void x264_ratecontrol_trace( x264_t *h, x264_trace_rate_t *t, int b_end );
 
 #endif

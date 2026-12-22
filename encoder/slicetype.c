@@ -1415,6 +1415,14 @@ static int scenecut_internal( x264_t *h, x264_mb_analysis_t *a, x264_frame_t **f
     }
 
     res = pcost >= (1.0 - f_bias) * icost;
+    if( p1 - p0 == 1 )
+    {
+        frame->trace.b_scenecut_tested = 1;
+        frame->trace.i_icost = icost;
+        frame->trace.i_pcost = pcost;
+        frame->trace.i_gop_size = i_gop_size;
+        frame->trace.f_scenecut_bias = f_bias;
+    }
     if( res && real_scenecut )
     {
         int imb = frame->i_intra_mbs[p1-p0];
@@ -1614,6 +1622,8 @@ void x264_slicetype_analyse( x264_t *h, int intra_minigop )
                 strcpy( path+bframes, "BP" );
                 uint64_t cost_b = slicetype_path_cost( h, &a, frames+last_nonb, path, cost_p );
 
+                frames[j]->trace.i_cost_p = cost_p;
+                frames[j]->trace.i_cost_b = cost_b;
                 if( cost_b < cost_p )
                     frames[j]->i_type = X264_TYPE_B;
                 else
@@ -1732,6 +1742,17 @@ void x264_slicetype_analyse( x264_t *h, int intra_minigop )
 
     if( b_vbv_lookahead )
         vbv_lookahead( h, &a, frames, num_frames, keyframe );
+
+    if( h->param.psz_dump_trace && !keyframe )
+        for( int j = 1; j < reset_start; j++ )
+        {
+            static const char type_chars[] = { '?', 'I', 'i', 'P', 'B', 'b', 'K' };
+            int len = X264_MIN( num_frames, (int)sizeof(frames[j]->trace.plan) - 1 );
+            for( int i = 0; i < len; i++ )
+                frames[j]->trace.plan[i] = type_chars[frames[i+1]->i_type];
+            frames[j]->trace.plan[len] = 0;
+            frames[j]->trace.i_plan_pos = j-1;
+        }
 
     /* Restore frametypes for all frames that haven't actually been decided yet. */
     for( int j = reset_start; j <= num_frames; j++ )

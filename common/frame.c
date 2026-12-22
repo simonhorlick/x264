@@ -791,6 +791,7 @@ x264_frame_t *x264_frame_pop_unused( x264_t *h, int b_fdec )
     frame->i_reference_count = 1;
     frame->b_intra_calculated = 0;
     frame->b_scenecut = 1;
+    memset( &frame->trace, 0, sizeof(frame->trace) );
     frame->b_keyframe = 0;
     frame->b_corrupt = 0;
     frame->i_slice_count = h->param.b_sliced_threads ? h->param.i_threads : 1;

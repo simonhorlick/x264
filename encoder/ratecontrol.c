@@ -1537,6 +1537,43 @@ void x264_ratecontrol_start( x264_t *h, int i_force_qp, int overhead )
         rc->last_non_b_pict_type = h->sh.i_type;
 }
 
+/* For --dump-trace: once after x264_ratecontrol_start and again after x264_ratecontrol_end. */
+void x264_ratecontrol_trace( x264_t *h, x264_trace_rate_t *t, int b_end )
+{
+    x264_ratecontrol_t *rc = h->rc;
+    if( b_end )
+    {
+        t->f_crf_avg = rc->b_abr ? h->fdec->f_crf_avg : 0;
+        if( rc->b_vbv )
+        {
+            t->f_buffer_after = (double)h->thread[0]->rc->buffer_fill_final / h->sps->vui.i_time_scale;
+            t->f_size_estimated = rc->frame_size_estimated;
+        }
+        return;
+    }
+    t->i_frame = h->fenc->i_frame;
+    t->b_abr = rc->b_abr;
+    t->b_2pass = rc->b_2pass;
+    t->b_vbv = rc->b_vbv;
+    t->f_qp = rc->qpm;
+    t->f_qp_novbv = rc->b_abr ? rc->qp_novbv : rc->qpm;
+    t->f_rate_factor = h->param.rc.i_rc_method == X264_RC_CRF ? h->param.rc.f_rf_constant : 0;
+    if( rc->b_abr )
+    {
+        t->f_blurred_complexity = rc->short_term_cplxcount ? rc->short_term_cplxsum / rc->short_term_cplxcount : 0;
+        t->f_rceq = rc->last_rceq;
+        t->i_satd = rc->last_satd;
+    }
+    if( rc->b_vbv )
+    {
+        t->f_buffer_size = rc->buffer_size;
+        t->f_buffer_rate = rc->buffer_rate;
+        t->f_buffer_before = rc->buffer_fill;
+        t->f_size_planned = rc->frame_size_planned;
+        t->f_size_maximum = rc->frame_size_maximum;
+    }
+}
+
 static float predict_row_size( x264_t *h, int y, float qscale )
 {
     /* average between two predictors:

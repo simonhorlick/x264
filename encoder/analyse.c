@@ -29,6 +29,7 @@
 #include "macroblock.h"
 #include "me.h"
 #include "ratecontrol.h"
+#include "trace.h"
 #include "analyse.h"
 #include "rdo.c"
 
@@ -2915,6 +2916,61 @@ static inline void mb_analyse_qp_rd( x264_t *h, x264_mb_analysis_t *a )
 /*****************************************************************************
  * x264_macroblock_analyse:
  *****************************************************************************/
+/* Record the costs the decision was made on, for --dump-trace. Stage 0 holds
+ * SATD-based costs and stage 1 rate-distortion costs. */
+static void trace_cost( int32_t *dst, int cost )
+{
+    *dst = cost < COST_MAX ? cost : -1;
+}
+
+static void trace_inter( x264_t *h, x264_mb_analysis_t *a, int stage, int i_skip_cost, int i_best )
+{
+    if( !h->param.psz_dump_trace )
+        return;
+    x264_trace_analysis_t *t = x264_trace_analysis( h );
+    int32_t *c = t->cost[stage];
+    int b = h->sh.i_type == SLICE_TYPE_B;
+    int b_rd_b = b && stage;
+
+    t->stages |= 1 << stage;
+    trace_cost( &t->best_inter[stage], i_best );
+    trace_cost( &c[TRACE_L0_16x16], stage ? a->l0.i_rd16x16 : a->l0.me16x16.cost );
+    trace_cost( &c[TRACE_16x8], b_rd_b ? a->i_rd16x8bi : b ? a->i_cost16x8bi : a->l0.i_cost16x8 );
+    trace_cost( &c[TRACE_8x16], b_rd_b ? a->i_rd8x16bi : b ? a->i_cost8x16bi : a->l0.i_cost8x16 );
+    trace_cost( &c[TRACE_8x8],  b_rd_b ? a->i_rd8x8bi  : b ? a->i_cost8x8bi  : a->l0.i_cost8x8 );
+    if( b )
+    {
+        trace_cost( &c[TRACE_SKIP], i_skip_cost );
+        trace_cost( &c[TRACE_DIRECT],   stage ? a->i_rd16x16direct : a->i_cost16x16direct );
+        trace_cost( &c[TRACE_L1_16x16], stage ? a->l1.i_rd16x16 : a->l1.me16x16.cost );
+        trace_cost( &c[TRACE_BI_16x16], stage ? a->i_rd16x16bi : a->i_cost16x16bi );
+    }
+}
+
+static void trace_intra( x264_t *h, x264_mb_analysis_t *a, int stage )
+{
+    if( !h->param.psz_dump_trace )
+        return;
+    x264_trace_analysis_t *t = x264_trace_analysis( h );
+
+    t->stages |= 1 << stage;
+    trace_cost( &t->cost[stage][TRACE_I16x16], a->i_satd_i16x16 );
+    trace_cost( &t->cost[stage][TRACE_I8x8], a->i_satd_i8x8 );
+    trace_cost( &t->cost[stage][TRACE_I4x4], a->i_satd_i4x4 );
+    trace_cost( &t->cost[stage][TRACE_PCM], a->i_satd_pcm );
+}
+
+/* Intra refresh lowers the QP of the macroblocks it forces intra. */
+static void trace_refresh( x264_t *h, x264_mb_analysis_t *a, int b_masked )
+{
+    if( !h->param.psz_dump_trace )
+        return;
+    x264_trace_analysis_t *t = x264_trace_analysis( h );
+    t->b_masked = b_masked;
+    t->i_lambda = a->i_lambda;
+    t->i_lambda2 = a->i_lambda2;
+}
+
 void x264_macroblock_analyse( x264_t *h )
 {
     x264_mb_analysis_t analysis;
@@ -2929,6 +2985,8 @@ void x264_macroblock_analyse( x264_t *h )
     if( h->param.analyse.b_mb_info )
         h->fdec->effective_qp[h->mb.i_mb_xy] = h->mb.i_qp; /* Store the real analysis QP. */
     mb_analyse_init( h, &analysis, h->mb.i_qp );
+    if( h->param.psz_dump_trace )
+        x264_trace_analysis_start( h, analysis.i_lambda, analysis.i_lambda2 );
 
     /*--------------------------- Do the analysis ---------------------------*/
     if( h->sh.i_type == SLICE_TYPE_I )
@@ -2937,8 +2995,12 @@ intra_analysis:
         if( analysis.i_mbrd )
             mb_init_fenc_cache( h, analysis.i_mbrd >= 2 );
         mb_analyse_intra( h, &analysis, COST_MAX );
+        trace_intra( h, &analysis, 0 );
         if( analysis.i_mbrd )
+        {
             intra_rd( h, &analysis, COST_MAX );
+            trace_intra( h, &analysis, 1 );
+        }
 
         i_cost = analysis.i_satd_i16x16;
         h->mb.i_type = I_16x16;
@@ -2962,6 +3024,7 @@ intra_analysis:
             if( !h->param.analyse.b_psy )
             {
                 mb_analyse_init_qp( h, &analysis, X264_MAX( h->mb.i_qp - h->mb.ip_offset, h->param.rc.i_qp_min ) );
+                trace_refresh( h, &analysis, 0 );
                 goto intra_analysis;
             }
         }
@@ -3197,6 +3260,9 @@ skip_analysis:
             else
                 mb_analyse_intra( h, &analysis, i_cost );
 
+            trace_inter( h, &analysis, 0, COST_MAX, i_cost );
+            trace_intra( h, &analysis, 0 );
+
             i_satd_inter = i_cost;
             i_satd_intra = X264_MIN3( analysis.i_satd_i16x16,
                                       analysis.i_satd_i8x8,
@@ -3215,7 +3281,9 @@ skip_analysis:
                 h->mb.i_partition = i_partition;
                 if( i_cost < COST_MAX )
                     mb_analyse_transform_rd( h, &analysis, &i_satd_inter, &i_cost );
+                trace_inter( h, &analysis, 1, COST_MAX, i_cost );
                 intra_rd( h, &analysis, i_satd_inter * 5/4 + 1 );
+                trace_intra( h, &analysis, 1 );
             }
 
             COPY2_IF_LT( i_cost, analysis.i_satd_i16x16, i_type, I_16x16 );
@@ -3240,6 +3308,7 @@ skip_analysis:
                     h->mc.copy[PIXEL_8x8]  ( h->mb.pic.p_fenc[2], FENC_STRIDE, h->mb.pic.p_fdec[2], FDEC_STRIDE, height );
                 }
                 mb_analyse_init_qp( h, &analysis, X264_MAX( h->mb.i_qp - h->mb.ip_offset, h->param.rc.i_qp_min ) );
+                trace_refresh( h, &analysis, 1 );
                 goto intra_analysis;
             }
 
@@ -3569,6 +3638,7 @@ skip_analysis:
             }
 
             i_satd_inter = i_cost;
+            trace_inter( h, &analysis, 0, COST_MAX, i_cost );
 
             if( analysis.i_mbrd )
             {
@@ -3606,11 +3676,14 @@ skip_analysis:
             }
             else
                 mb_analyse_intra( h, &analysis, i_satd_inter );
+            trace_intra( h, &analysis, 0 );
 
             if( analysis.i_mbrd )
             {
                 mb_analyse_transform_rd( h, &analysis, &i_satd_inter, &i_cost );
+                trace_inter( h, &analysis, 1, i_bskip_cost, i_cost );
                 intra_rd( h, &analysis, i_satd_inter * 17/16 + 1 );
+                trace_intra( h, &analysis, 1 );
             }
 
             COPY2_IF_LT( i_cost, analysis.i_satd_i16x16, i_type, I_16x16 );

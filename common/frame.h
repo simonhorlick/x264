@@ -137,6 +137,16 @@ typedef struct x264_frame
     uint16_t *i_propagate_cost;
     uint16_t *i_inv_qscale_factor;
     int     b_scenecut; /* Set to zero if the frame cannot possibly be part of a real scenecut. */
+    struct
+    {
+        int     b_scenecut_tested;
+        int     i_icost, i_pcost;       /* the two sides of the scenecut test */
+        int     i_gop_size;
+        float   f_scenecut_bias;
+        int64_t i_cost_p, i_cost_b;     /* b-adapt 1: this frame as P or as B, 0 if not compared */
+        int     i_plan_pos;             /* where this frame is in the plan */
+        char    plan[64];               /* types the lookahead expected when it settled this frame */
+    } trace;            /* with --dump-trace */
     float   f_weighted_cost_delta[X264_BFRAME_MAX+2];
     uint32_t i_pixel_sum[3];
     uint64_t i_pixel_ssd[3];

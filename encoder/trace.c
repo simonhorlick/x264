@@ -22,7 +22,9 @@
  *****************************************************************************/
 
 #include "common/common.h"
-#include "trace.h"
+#include "ratecontrol.h"
+
+#include <math.h>
 
 int x264_trace_open( x264_t *h )
 {
@@ -44,22 +46,80 @@ int x264_trace_open( x264_t *h )
     return 0;
 }
 
+/* What is gathered while a frame is coded, in h->fdec->trace_mb. The arrays
+ * of one element per macroblock follow it in this order. */
+typedef struct
+{
+    x264_trace_slicetype_t slicetype;   /* first, for its int64_t */
+    int32_t costs[(X264_BFRAME_MAX+2)*(X264_BFRAME_MAX+2)];
+    x264_trace_look_t look;
+    x264_trace_rate_t rate;
+    char names[X264_TRACE_LAYERS][X264_TRACE_NAME];
+} trace_t;
+
+static x264_trace_mb_t *trace_mb( x264_t *h )
+{
+    return (x264_trace_mb_t*)((trace_t*)h->fdec->trace_mb + 1);
+}
+
+static x264_trace_look_mb_t *trace_look_mb( x264_t *h )
+{
+    return (x264_trace_look_mb_t*)(trace_mb( h ) + h->mb.i_mb_count);
+}
+
+static x264_trace_analysis_t *trace_analysis_mb( x264_t *h )
+{
+    return (x264_trace_analysis_t*)(trace_look_mb( h ) + h->mb.i_mb_count);
+}
+
+static float *trace_layer( x264_t *h, int layer )
+{
+    return (float*)(trace_analysis_mb( h ) + h->mb.i_mb_count) + layer * h->mb.i_mb_count;
+}
+
 /* Called before the frame's slices are coded, from a single thread. */
 int x264_trace_frame_start( x264_t *h )
 {
     if( !h->fdec->trace_mb )
     {
-        h->fdec->trace_mb = x264_malloc( h->mb.i_mb_count * (sizeof(x264_trace_mb_t) + sizeof(x264_trace_look_mb_t))
-                                         + sizeof(x264_trace_look_t) );
+        h->fdec->trace_mb = x264_malloc( sizeof(trace_t) + h->mb.i_mb_count *
+            (sizeof(x264_trace_mb_t) + sizeof(x264_trace_look_mb_t) + sizeof(x264_trace_analysis_t)
+             + X264_TRACE_LAYERS * sizeof(float)) );
         if( !h->fdec->trace_mb )
             return -1;
     }
+    memset( h->fdec->trace_mb, 0, sizeof(trace_t) );
+    float *layers = trace_layer( h, 0 );
+    for( int i = 0; i < X264_TRACE_LAYERS * h->mb.i_mb_count; i++ )
+        layers[i] = NAN;
     return 0;
 }
 
-static x264_trace_look_t *trace_look( x264_t *h )
+static void trace_slicetype( x264_t *h )
 {
-    return (x264_trace_look_t*)((x264_trace_mb_t*)h->fdec->trace_mb + h->mb.i_mb_count);
+    x264_frame_t *fenc = h->fenc;
+    trace_t *trace = h->fdec->trace_mb;
+    x264_trace_slicetype_t *t = &trace->slicetype;
+    int n = h->param.i_bframe + 2;
+
+    t->i_frame = fenc->i_frame;
+    t->i_type = fenc->i_type;
+    t->i_forced_type = fenc->i_forced_type;
+    t->b_scenecut_ruled_out = !fenc->b_scenecut;
+    t->b_scenecut_tested = fenc->trace.b_scenecut_tested;
+    t->i_scenecut_icost = fenc->trace.i_icost;
+    t->i_scenecut_pcost = fenc->trace.i_pcost;
+    t->f_scenecut_bias = fenc->trace.f_scenecut_bias;
+    t->i_gop_size = fenc->trace.i_gop_size;
+    t->i_bframes = IS_X264_TYPE_B( fenc->i_type ) ? 0 : fenc->i_bframes;
+    t->i_cost_p = fenc->trace.i_cost_p;
+    t->i_cost_b = fenc->trace.i_cost_b;
+    t->i_plan_pos = fenc->trace.i_plan_pos;
+    memcpy( t->plan, fenc->trace.plan, sizeof(t->plan) );
+    t->n = n;
+    for( int i = 0; i < n; i++ )
+        for( int j = 0; j < n; j++ )
+            trace->costs[i*n+j] = h->frames.b_have_lowres ? fenc->i_cost_est[i][j] : -1;
 }
 
 /* Copy what the lookahead left on the input frame. Called once the frame's
@@ -68,8 +128,8 @@ static x264_trace_look_t *trace_look( x264_t *h )
 void x264_trace_lookahead( x264_t *h )
 {
     x264_frame_t *fenc = h->fenc;
-    x264_trace_look_t *look = trace_look( h );
-    x264_trace_look_mb_t *mb = (x264_trace_look_mb_t*)(look + 1);
+    x264_trace_look_t *look = &((trace_t*)h->fdec->trace_mb)->look;
+    x264_trace_look_mb_t *mb = trace_look_mb( h );
     int b_offsets = h->param.rc.i_aq_mode || h->param.rc.b_mb_tree;
     int b = 0, p1 = 0;
 
@@ -83,7 +143,13 @@ void x264_trace_lookahead( x264_t *h )
     int b_costs = h->frames.b_have_lowres && b >= 0 && p1 >= b && p1 <= h->param.i_bframe + 1
                   && fenc->i_cost_est[b][p1-b] >= 0 && fenc->lowres_costs[b][p1-b];
 
-    memset( look, 0, sizeof(*look) );
+    int b_propagate = h->param.rc.b_mb_tree && !h->param.rc.b_stat_read && h->fdec->b_kept_as_ref;
+    int16_t (*mvs[2])[2] = { b_costs && b > 0 ? fenc->lowres_mvs[0][b-1] : NULL,
+                             b_costs && p1 > b ? fenc->lowres_mvs[1][p1-b-1] : NULL };
+
+    trace_slicetype( h );
+    x264_ratecontrol_trace( h, &((trace_t*)h->fdec->trace_mb)->rate, 0 );
+
     look->i_frame = fenc->i_frame;
     look->i_dist_l0 = b;
     look->i_dist_l1 = p1 - b;
@@ -97,7 +163,39 @@ void x264_trace_lookahead( x264_t *h )
         mb[i].f_qp_offset = b_offsets ? fenc->f_qp_offset[i] : 0;
         mb[i].i_intra_cost = b_costs ? fenc->i_intra_cost[i] : 0;
         mb[i].i_inter_cost = b_costs ? fenc->lowres_costs[b][p1-b][i] : 0;
+        mb[i].i_propagate_cost = b_propagate ? fenc->i_propagate_cost[i] : 0;
+        mb[i].i_inv_qscale = b_offsets && fenc->i_inv_qscale_factor ? fenc->i_inv_qscale_factor[i] : 256;
+        for( int l = 0; l < 2; l++ )
+            if( mvs[l] && mvs[l][0][0] != 0x7fff )
+                CP32( mb[i].mv[l], mvs[l][i] );
+            else
+                M32( mb[i].mv[l] ) = 0;
     }
+}
+
+/* Called as each macroblock's analysis starts. */
+void x264_trace_analysis_start( x264_t *h, int i_lambda, int i_lambda2 )
+{
+    x264_trace_analysis_t *t = x264_trace_analysis( h );
+    memset( t, 0, sizeof(*t) );
+    memset( t->cost, -1, sizeof(t->cost) );
+    memset( t->best_inter, -1, sizeof(t->best_inter) );
+    t->i_lambda = i_lambda;
+    t->i_lambda2 = i_lambda2;
+}
+
+x264_trace_analysis_t *x264_trace_analysis( x264_t *h )
+{
+    return trace_analysis_mb( h ) + h->mb.i_mb_xy;
+}
+
+void x264_trace_value( x264_t *h, int layer, const char *name, float value )
+{
+    if( !h->param.psz_dump_trace || layer < 0 || layer >= X264_TRACE_LAYERS )
+        return;
+    /* Slice threads may all write the name, but they write the same one. */
+    strncpy( ((trace_t*)h->fdec->trace_mb)->names[layer], name, X264_TRACE_NAME - 1 );
+    trace_layer( h, layer )[h->mb.i_mb_xy] = value;
 }
 
 /* Record the macroblock just coded. A macroblock that is coded again, after a
@@ -106,7 +204,8 @@ void x264_trace_mb( x264_t *h, int bits )
 {
     int mb_xy = h->mb.i_mb_xy;
     int i_type = h->mb.i_type;
-    x264_trace_mb_t *t = (x264_trace_mb_t*)h->fdec->trace_mb + mb_xy;
+    x264_trace_mb_t *t = trace_mb( h ) + mb_xy;
+    x264_trace_analysis_t *a = trace_analysis_mb( h ) + mb_xy;
 
     memset( t, 0, sizeof(*t) );
     memset( t->intra4x4, -1, sizeof(t->intra4x4) );
@@ -119,6 +218,13 @@ void x264_trace_mb( x264_t *h, int bits )
     t->cbp = h->mb.cbp[mb_xy] & 0x3f;
     t->transform8x8 = h->mb.mb_transform_size[mb_xy];
     t->bits = bits;
+    a->ssd[0] = h->pixf.ssd[PIXEL_16x16]( h->mb.pic.p_fenc[0], FENC_STRIDE, h->mb.pic.p_fdec[0], FDEC_STRIDE );
+    if( CHROMA_FORMAT )
+    {
+        int size = CHROMA444 ? PIXEL_16x16 : h->luma2chroma_pixel[PIXEL_16x16];
+        for( int p = 1; p < 3; p++ )
+            a->ssd[1] += h->pixf.ssd[size]( h->mb.pic.p_fenc[p], FENC_STRIDE, h->mb.pic.p_fdec[p], FDEC_STRIDE );
+    }
 
     if( IS_INTRA( i_type ) )
     {
@@ -141,6 +247,15 @@ void x264_trace_mb( x264_t *h, int bits )
         }
 }
 
+static void trace_chunk( FILE *f, const char *tag, const void *head, uint32_t head_size, const void *body, uint32_t body_size )
+{
+    uint32_t size = head_size + body_size;
+    fwrite( tag, 1, 4, f );
+    fwrite( &size, 4, 1, f );
+    fwrite( head, 1, head_size, f );
+    fwrite( body, 1, body_size, f );
+}
+
 /* Called once per frame, in coding order, from the thread that owns the API. */
 void x264_trace_frame_end( x264_t *h, int frame_size )
 {
@@ -159,14 +274,16 @@ void x264_trace_frame_end( x264_t *h, int frame_size )
         .f_qp_avg = h->fdec->f_qp_avg_aq,
         .f_qp_avg_rc = h->fdec->f_qp_avg_rc,
     };
-    uint32_t size = sizeof(fr) + h->mb.i_mb_count * sizeof(x264_trace_mb_t);
-    fwrite( "FRAM", 1, 4, f );
-    fwrite( &size, 4, 1, f );
-    fwrite( &fr, sizeof(fr), 1, f );
-    fwrite( h->fdec->trace_mb, sizeof(x264_trace_mb_t), h->mb.i_mb_count, f );
-    size = sizeof(x264_trace_look_t) + h->mb.i_mb_count * sizeof(x264_trace_look_mb_t);
-    fwrite( "LOOK", 1, 4, f );
-    fwrite( &size, 4, 1, f );
-    fwrite( trace_look( h ), 1, size, f );
+    trace_t *t = h->fdec->trace_mb;
+    int n = h->mb.i_mb_count;
+    x264_ratecontrol_trace( h, &t->rate, 1 );
+    trace_chunk( f, "FRAM", &fr, sizeof(fr), trace_mb( h ), n * sizeof(x264_trace_mb_t) );
+    trace_chunk( f, "LOOK", &t->look, sizeof(t->look), trace_look_mb( h ), n * sizeof(x264_trace_look_mb_t) );
+    trace_chunk( f, "ANLS", "", 0, trace_analysis_mb( h ), n * sizeof(x264_trace_analysis_t) );
+    trace_chunk( f, "RATE", &t->rate, sizeof(t->rate), "", 0 );
+    trace_chunk( f, "SLTY", &t->slicetype, sizeof(t->slicetype), t->costs, t->slicetype.n * t->slicetype.n * sizeof(int32_t) );
+    for( int i = 0; i < X264_TRACE_LAYERS; i++ )
+        if( t->names[i][0] )
+            trace_chunk( f, "USER", t->names[i], X264_TRACE_NAME, trace_layer( h, i ), n * sizeof(float) );
     fclose( f );
 }
