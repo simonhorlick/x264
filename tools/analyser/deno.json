@@ -2,6 +2,7 @@
   "tasks": {
     "analyse": "deno run --allow-read --allow-write src/cli.ts",
     "diff": "deno run --allow-read src/cli_diff.ts",
+    "clips": "deno run --allow-read --allow-write --allow-run --allow-env src/cli_clips.ts",
     "build": "deno run --allow-read --allow-write --allow-run scripts/build.ts",
     "web": "deno run --allow-read --allow-run --allow-net web/serve.ts",
     "test": "deno run --allow-read --allow-write --allow-run --allow-env test/run.ts"

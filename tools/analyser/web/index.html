@@ -6,6 +6,7 @@
 <div class="app">
 <header class="bar">
   <h1>x264 Stream Analyser</h1>
+  <nav class="crumb" id="crumb" aria-label="Clip" hidden></nav>
   <div class="files" id="files"></div>
   <span class="spacer"></span>
   <label class="btn" for="pick"><span id="add-label">Choose files</span></label>
@@ -23,6 +24,8 @@
   </dl>
   <button type="button" class="btn" id="example" hidden>Open the example</button>
 </main>
+
+<main class="clips" id="clips" hidden></main>
 
 <section class="panel tl" id="timeline" aria-label="Bits per frame" hidden>
   <div class="row">

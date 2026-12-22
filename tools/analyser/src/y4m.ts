@@ -11,6 +11,11 @@ export class Y4m {
   readonly width: number;
   readonly height: number;
   readonly count: number;
+  /** Frames per second, 25 if the file does not say. */
+  readonly fps: number;
+  readonly interlaced: boolean;
+  /** Length of the file's header, and where the samples of the first frame are. */
+  private readonly head: number;
   private readonly start: number;
   private readonly stride: number;
   private readonly src: ByteSource;
@@ -25,11 +30,20 @@ export class Y4m {
     if (!/^420(jpeg|mpeg2|paldv)?$/.test(csp)) throw new Error(`y4m colour space ${csp} is not 8-bit 4:2:0`);
     this.width = Number(tag("W")), this.height = Number(tag("H"));
     if (!(this.width > 0 && this.height > 0)) throw new Error("y4m header has no frame size");
-    this.start = top.indexOf(10, end + 1) + 1;
+    const [num, den] = (tag("F") ?? "").split(":").map(Number);
+    this.fps = num > 0 && den > 0 ? num / den : 25;
+    this.interlaced = /^[tbm]/.test(tag("I") ?? "p");
+    this.head = end + 1;
+    this.start = top.indexOf(10, this.head) + 1;
     const cw = (this.width + 1) >> 1, ch = (this.height + 1) >> 1;
-    this.stride = this.start - end - 1 + this.width * this.height + 2 * cw * ch;
+    this.stride = this.start - this.head + this.width * this.height + 2 * cw * ch;
     // Frame headers may carry parameters, but nothing writes them, so all are as long as the first.
-    this.count = Math.floor((this.src.size - end - 1) / this.stride);
+    this.count = Math.floor((this.src.size - this.head) / this.stride);
+  }
+
+  /** Length of the file up to the end of its first `frames` frames. */
+  length(frames: number): number {
+    return this.head + Math.min(frames, this.count) * this.stride;
   }
 
   /** A frame padded to whole macroblocks by repeating its last row and column, as x264 pads its input. */

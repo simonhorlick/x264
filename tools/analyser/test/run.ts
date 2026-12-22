@@ -3,10 +3,12 @@
 // encoder's own record, and that the reconstructed samples equal ffmpeg's.
 // Checks that the rest of the trace is consistent with the stream and itself.
 // Also checks that tracing leaves the stream unchanged, and that comparing two
-// streams finds the differences there are and no others.
+// streams finds the differences there are and no others, and that a run over
+// several clips adds up.
 //
 //   deno task test [clip.y4m ...]        clips default to $X264_CLIPS/*_cif.y4m
 import { createHash } from "node:crypto";
+import { bdRate, clipBdRate, differing, groupChange, kbps, Results, sizeChange, totalBits } from "../src/clips.ts";
 import { compareSignatures, DIFF_KINDS, signature } from "../src/diff.ts";
 import { Reconstructor } from "../src/recon.ts";
 import { type PicInfo, Stream } from "../src/stream.ts";
@@ -14,6 +16,7 @@ import { Trace, type TraceFrame } from "../src/trace.ts";
 import { Unsupported } from "../src/params.ts";
 import { CLASS_NAMES } from "../src/pic.ts";
 import { mbSsd, Y4m } from "../src/y4m.ts";
+import { clipsPage, firstView } from "../web/clips.ts";
 
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const X264 = Deno.env.get("X264") ?? ROOT + "x264";
@@ -330,6 +333,66 @@ for (const [name, opts] of UNSUPPORTED) {
   }
   const ok = msg.startsWith("refused");
   console.log(`${ok ? "ok  " : "FAIL"}  unsupported ${name}  (${msg})`);
+  if (!ok) failures++;
+}
+
+/** Runs the clips command, and checks its results against the streams it wrote and against each other. */
+async function clipsCase(name: string, optsB: string | null, check: (r: Results, bad: string[]) => void) {
+  if (only && !name.includes(only)) return;
+  const bad: string[] = [], dir = `${tmp}/clips`, list = clips.slice(0, 2);
+  const run = async () => {
+    const o = await new Deno.Command(Deno.execPath(), {
+      args: ["run", "--allow-read", "--allow-write", "--allow-run", "--allow-env", new URL("../src/cli_clips.ts", import.meta.url).pathname,
+        "-o", dir, "--x264", X264, ...optsB === null ? [] : ["--b", optsB], "--crf", "24,30,36", "--frames", "12", ...list],
+    }).output();
+    const text = new TextDecoder().decode(o.stdout) + new TextDecoder().decode(o.stderr);
+    if (!o.success) throw new Error(text.trim().split("\n").slice(-3).join(" "));
+    return text;
+  };
+  try {
+    await run();
+    const r: Results = JSON.parse(Deno.readTextFileSync(`${dir}/results.json`));
+    if (r.clips.length !== list.length || r.clips.some((c) => c.points.length !== 3)) bad.push("clips or rates are missing");
+    for (const c of r.clips) for (const p of c.points) for (const e of p.b ? [p.a, p.b] : [p.a]) {
+      const stream = new Stream(Deno.readFileSync(`${dir}/${e.stream}`)), at = `${c.name} ${p.rate}`;
+      // Without the settings string, which the results leave out; its start code and header stay.
+      const bits = stream.pics.reduce((a, p) => a + p.nals.reduce((s, n) => s + (n.type === 6 ? n.payload + 1 - n.offset : n.size) * 8, 0), 0), blocks = stream.pics.length * Math.ceil(c.width / 16) * Math.ceil(c.height / 16);
+      if (Math.abs(totalBits(e) - bits) > 1) bad.push(`${at}: ${totalBits(e)} bits by kind, ${bits} in the frames`);
+      if (e.intra + e.inter + e.skip !== blocks) bad.push(`${at}: ${e.intra + e.inter + e.skip} of ${blocks} blocks counted`);
+      if (Math.abs(kbps(c, e) - bits * c.fps / c.frames / 1000) > 0.01) bad.push(`${at}: ${kbps(c, e)} kb/s`);
+      if (!(e.psnr[0] > 20 && e.ssim > 0.5 && e.ssim < 1)) bad.push(`${at}: PSNR ${e.psnr[0]}, SSIM ${e.ssim}`);
+      if (p.b && Math.abs(groupChange(p).reduce((a, b) => a + b, 0) - sizeChange(p)) > 1e-6) bad.push(`${at}: the changes by kind do not add up`);
+    }
+    check(r, bad);
+    const html = clipsPage(r, firstView(r)), stray = /undefined|NaN|Infinity|\[object/.exec(html);
+    if (stray) bad.push(`the page says ${stray[0]}`);
+    for (const c of list) if (!html.includes(`>${c.split("/").pop()!.replace(/\.y4m$/, "")}</a>`)) bad.push(`the page lacks ${c}`);
+    if (!/6 of 6 were done before/.test(await run())) bad.push("a second run did not take over the first one's results");
+    runs += r.clips.length * 3 * r.configs.length;
+  } catch (e) {
+    bad.push((e as Error).message);
+  }
+  await Deno.remove(dir, { recursive: true }).catch(() => {});
+  console.log(`${bad.length ? "FAIL" : "ok  "}  ${name}`);
+  for (const b of bad.slice(0, 6)) console.log(`        ${b}`);
+  if (bad.length) failures++;
+}
+await clipsCase("clips, one configuration", null, (r, bad) => r.configs.length === 1 || bad.push("found two configurations"));
+await clipsCase("clips, the same twice", "", (r, bad) => {
+  for (const c of r.clips) for (const p of c.points) if (sizeChange(p) || differing(p)) bad.push(`${c.name} ${p.rate}: ${sizeChange(p)}%, ${differing(p)}% of blocks differ`);
+});
+await clipsCase("clips, a worse one", "--subme 1 --me dia --ref 1", (r, bad) => {
+  for (const c of r.clips) {
+    const v = clipBdRate(c, "psnr");
+    if (!(v > 0)) bad.push(`${c.name}: BD-rate ${v}%`);
+  }
+});
+if (!only || "clips, bd-rate".includes(only)) {
+  // By hand: a constant factor on the rate is that factor, whatever the curve; without a common range there is no answer.
+  const curve = [[100, 30], [210, 33.1], [450, 36], [1000, 38.7]] as [number, number][];
+  const times = (f: number) => bdRate(curve, curve.map(([r, q]) => [r * f, q])), apart = bdRate(curve, curve.map(([r, q]) => [r, q + 20]));
+  const ok = Math.abs(times(1)) < 1e-9 && Math.abs(times(0.9) + 10) < 1e-6 && Math.abs(times(1.25) - 25) < 1e-6 && Number.isNaN(apart);
+  console.log(`${ok ? "ok  " : "FAIL"}  clips, bd-rate`);
   if (!ok) failures++;
 }
 

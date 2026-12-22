@@ -208,7 +208,7 @@ export function parseSeiX264(rb: Rbsp): X264Info | null {
       let end = p + size;
       while (end > p + 16 && b[end - 1] === 0) end--;
       const raw = new TextDecoder().decode(b.subarray(p + 16, end));
-      const m = /core (\d+)(?: (\S+))?/.exec(raw);
+      const m = /core (\d+)(?: ([^\s-]\S*))?/.exec(raw);
       const options: Record<string, string> = {};
       const oi = raw.indexOf("options: ");
       if (oi >= 0) {

@@ -15,6 +15,9 @@ function startWorker(): Worker | null {
   }
 }
 
+/** What calls fail with that were still waiting when their client was closed. */
+export class Closed extends Error {}
+
 /** Talks to the engine of one stream. */
 export class Client {
   private send!: (r: Request) => void;
@@ -37,7 +40,7 @@ export class Client {
     };
     // A content security policy blocks the worker after it was created. Nothing was answered yet, so start over here.
     worker.onerror = (e) => {
-      if (alive) return this.failAll(e.message || "the decoder crashed");
+      if (alive) return this.failAll(new Error(e.message || "the decoder crashed"));
       this.worker = null;
       this.runHere();
       for (const { req } of this.waiting.values()) this.send(req);
@@ -63,8 +66,8 @@ export class Client {
     else w?.ok(r.result);
   }
 
-  private failAll(msg: string) {
-    for (const w of this.waiting.values()) w.fail(new Error(msg));
+  private failAll(e: Error) {
+    for (const w of this.waiting.values()) w.fail(e);
     this.waiting.clear();
   }
 
@@ -79,5 +82,6 @@ export class Client {
   close() {
     this.worker?.terminate();
     for (const k of Object.keys(this.on) as (keyof Events)[]) delete this.on[k];
+    this.failAll(new Closed("the stream was closed"));
   }
 }

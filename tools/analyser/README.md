@@ -37,6 +37,42 @@ the frame it shows and not its index, so CABAC and CAVLC streams can be compared
 A block that differs only in a vector it inherits from its neighbours is
 listed apart, as a consequence and not a decision.
 
+## Many clips
+
+To see whether a change helps in general, encode a set of clips with it and
+without it, and open the results:
+
+    deno task clips -o out --b "--me umh"               # defaults against --me umh
+    deno task clips -o out --x264 ../old/x264 --x264-b ../../x264 --b ""
+    deno task clips -o out --a "--preset slow" --only foreman,mobcal
+    deno task web out
+
+Each clip is encoded at four CRFs (`--crf`, `--qp` or `--bitrate` for others),
+60 frames of it unless `--frames` says otherwise, with one thread so that the
+decisions do not depend on timing. Clips are the `.y4m` files and directories
+named, or else those in `/mnt/pool/testclips`. What cannot be analysed is left
+out and listed with the reason. A run can be stopped and started again, or given
+more clips later: what is there and was made the same way is kept.
+`deno task clips --help` lists all options.
+
+The page then opens on an overview: BD-rate on luma PSNR and SSIM, size, quality,
+blocks decided differently and time, over all clips, by picture size and by clip,
+and which kinds of bits the change came from. Click a clip to open its streams,
+traces and source in the page described above, and "All clips" or the browser's
+back button to return. With one configuration it shows sizes and quality instead.
+
+PSNR and SSIM do not reward the detail that psy-RD keeps, and psy-RD is on by
+default. To judge a change by them, also run it with `--tune psnr` or
+`--tune ssim` in both `--a` and `--b`: the result can have the other sign.
+
+Every clip counts the same in the means. BD-rate is the change in bits at equal
+quality, from curves through all rates (piecewise cubic, as usual). PSNR and SSIM
+are x264's own means over the frames. Take the times as rough, since clips are
+encoded side by side with tracing on.
+
+Traces are most of what is stored: about 200 MB for 60 frames of a 1080p clip
+with two configurations at four rates. `--no-trace` leaves them out.
+
 ## Command line
 
     deno task analyse stream.264                        # one line per frame, bits by category
@@ -78,8 +114,11 @@ the ledger residue; anything but zero is a parser bug.
     src/diff.ts       comparison of two streams
     src/summary.ts    bits of a frame by kind
     src/cli.ts        command line, cli_diff.ts for two streams
+    src/clips.ts      results over many clips and the figures drawn from them
+    src/cli_clips.ts  encodes the clips; clips_worker.ts does one at one rate
     web/engine.ts     everything that runs in the worker, one per stream; client.ts talks to it
     web/app.ts        state and controls of the page
+    web/clips.ts      the overview of all clips
     web/paint.ts      the picture; layers.ts has the figures it can be coloured by
     web/timeline.ts   the chart; panels.ts the text beside the picture
     web/serve.ts      local server
@@ -110,6 +149,8 @@ The reconstructed samples must equal what ffmpeg decodes, and their error agains
 the source must equal x264's. MB-tree offsets must follow from the traced costs,
 and the stream must be byte-identical with and without tracing. Comparison is
 checked on streams that decide the same with different entropy coders, and
-against the trace of one stream for a pair that does not.
+against the trace of one stream for a pair that does not. A run over two clips
+is checked against the streams it wrote.
 
-Set `FFMPEG` to use a particular ffmpeg. The page itself has no automatic test.
+Set `FFMPEG` to use a particular ffmpeg. Of the page only the overview's
+content is tested.

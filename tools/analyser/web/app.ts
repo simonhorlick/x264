@@ -1,8 +1,10 @@
 // The page: loads files, keeps track of what is shown, and connects the parts.
+import { anchorOf, Clip, Results, RESULTS_VERSION } from "../src/clips.ts";
 import { DIFF_KINDS, DIFF_LABELS, incomparable } from "../src/diff.ts";
 import { Planes } from "../src/recon.ts";
 import { FrameSummary, GROUPS } from "../src/summary.ts";
-import { Client } from "./client.ts";
+import { Client, Closed } from "./client.ts";
+import { clipsPage, ClipsView, firstView, rateSwitch } from "./clips.ts";
 import { compareSignatures, FrameView, MbView, PixelView, ScanItem, StreamIndex } from "./engine.ts";
 import { esc, GROUP_LABELS, int, num, pct, short, signed, TYPE_NAMES } from "./format.ts";
 import { Layer, PIC_LAYERS, TRACE_LAYERS } from "./layers.ts";
@@ -66,12 +68,29 @@ const front = () => state.sides[state.view === 2 ? 1 : state.view] ?? state.side
 const target = () => state.hover >= 0 ? state.hover : state.pin >= 0 ? state.pin : state.last;
 const messageOf = (e: unknown) => e instanceof Error ? e.message : String(e);
 
+/** The clips of a comparison, when the page was opened on one. */
+interface Library {
+  results: Results;
+  /** What the paths in the results and the names of the clips are appended to. */
+  files: string;
+  sources: string;
+  view: ClipsView;
+  /** The clip whose streams are open, or null for the overview. */
+  at: { clip: Clip; rate: number } | null;
+  /** How far the overview and the page were scrolled when it was left. */
+  scroll: [number, number];
+}
+let library: Library | null = null;
+/** Aborted on the way to another clip, so that what was still being fetched and opened for this one is dropped. */
+let trip = new AbortController();
+
 function say(text: string, bad = false) {
   const m = $("message");
   m.textContent = text;
   m.hidden = !text;
   m.classList.toggle("bad", bad);
 }
+const complain = (e: unknown, about = "") => e instanceof Closed || say(about + messageOf(e), true);
 
 // ---------- redrawing ----------
 
@@ -116,14 +135,21 @@ async function kindOf(b: Blob): Promise<"stream" | "trace" | "source" | "contain
 
 async function load(files: Named[]) {
   say("");
+  const problems = await take(files);
+  if (problems.length) say(problems.join(" "), true);
+}
+
+/** Open files, and return what went wrong. */
+async function take(files: Named[]): Promise<string[]> {
+  const { signal } = trip;
   const kinds = await Promise.all(files.map((f) => kindOf(f.data))), problems: string[] = [];
   const each = async (kind: string, f: (x: Named) => Promise<void>) => {
     for (const [i, x] of files.entries()) {
-      if (kinds[i] !== kind) continue;
+      if (kinds[i] !== kind || signal.aborted) continue;
       try {
         await f(x);
       } catch (e) {
-        problems.push(`${x.name}: ${messageOf(e)}.`);
+        if (!(e instanceof Closed)) problems.push(`${x.name}: ${messageOf(e)}.`);
       }
     }
   };
@@ -135,14 +161,15 @@ async function load(files: Named[]) {
     if (kinds[i] === "container") problems.push(`${f.name} is a container. Extract the stream with: ffmpeg -i ${f.name} -c copy -bsf:v h264_mp4toannexb out.264`);
     else if (!kinds[i]) problems.push(`${f.name} is not a raw H.264 stream, an x264 trace or a .y4m source.`);
   });
-  if (problems.length) say(problems.join(" "), true);
+  return problems;
 }
 
 async function addStream({ name, data }: Named) {
-  const client = new Client();
+  const client = new Client(), { signal } = trip;
   let index: StreamIndex;
   try {
     index = await client.call("open", data);
+    if (signal.aborted) throw new Closed();
     const a = state.sides[0]?.index, sps = (i: StreamIndex) => ({ sps: i }) as unknown as Parameters<typeof incomparable>[0];
     const why = a && incomparable(sps(a), sps(index));
     if (why) throw new Error(`cannot be compared with ${state.sides[0].name}, ${why}`);
@@ -168,7 +195,7 @@ async function addStream({ name, data }: Named) {
   };
   if (comparing()) state.sides.pop()!.client.close();
   state.sides.push(s);
-  if (state.source) client.call("source", state.source.data).catch((e) => say(`${state.source?.name}: ${messageOf(e)}.`, true));
+  if (state.source) client.call("source", state.source.data).catch((e) => complain(e, `${state.source?.name}: `));
   arrange();
 }
 
@@ -199,6 +226,8 @@ function remove(what: string) {
   const [s] = state.sides.splice("AB".indexOf(what), 1);
   s?.client.close();
   arrange();
+  // With the last stream of a clip gone there is nothing left to see of it.
+  if (library && !state.sides.length) toOverview();
 }
 
 /** Start over with the current set of streams. */
@@ -211,7 +240,7 @@ function arrange() {
   if (!state.sides.length) state.source = null, state.pin = state.last = -1;
   for (const s of state.sides) {
     s.sigs.fill(null);
-    s.client.call("scan", comparing());
+    s.client.call("scan", comparing()).catch(complain);
   }
   state.col = 0;
   if (!state.zoomed) fit();
@@ -273,6 +302,7 @@ async function show() {
       try {
         views = await Promise.all(sides.map((s, i) => ids[i] === undefined ? null : s.client.call("frame", ids[i], sides.length > 1)));
       } catch (e) {
+        if (gen !== state.generation) continue;
         say(messageOf(e), true);
         break;
       }
@@ -329,7 +359,7 @@ async function detail() {
       if (state.tab === "block") redraw("panel");
     }
   } catch (e) {
-    say(messageOf(e), true);
+    complain(e);
   } finally {
     asking = false;
   }
@@ -704,6 +734,108 @@ function paintThumb(cv: HTMLCanvasElement, t: Thumb, p: Planes, minus: Planes | 
   }
 }
 
+// ---------- clips ----------
+
+/** Whether the overview of all clips is what there is to see. */
+const overview = () => !!library && !library.at && !state.sides.length;
+
+function renderClips() {
+  if (!library) return;
+  const box = $("clips"), was = (document.activeElement as HTMLElement | null)?.dataset ?? {}, wide = () => box.querySelector<HTMLElement>(".by-clip");
+  const { act, value } = was, left = wide()?.scrollLeft ?? 0;
+  box.innerHTML = clipsPage(library.results, library.view);
+  const table = wide();
+  if (table) table.scrollLeft = left;
+  // The button just used was replaced by its successor.
+  if (act) [...box.querySelectorAll<HTMLElement>("[data-act]")].find((b) => b.dataset.act === act && b.dataset.value === value)?.focus({ preventScroll: true });
+}
+
+function renderCrumb() {
+  const at = library?.at, html = !library || overview() ? "" : `<button type="button" class="btn" data-act="up">← All clips</button>` +
+    (at ? `<b>${esc(at.clip.name)}</b>${at.clip.points.length > 1 ? rateSwitch(library.results, at.rate, at.clip.points.map((p) => p.rate)) : ""}` : "");
+  const box = $("crumb");
+  box.hidden = !html;
+  if (box.dataset.html === html) return;
+  box.innerHTML = box.dataset.html = html;
+}
+
+/** Where we are is in the address, so that the browser's back button and bookmarks work. */
+function toOverview() {
+  if (location.hash.length > 1) location.hash = "";
+  else navigate();
+}
+
+function clipsClick(e: Event) {
+  const b = (e.target as HTMLElement).closest<HTMLElement>("[data-act]"), l = library;
+  if (!b || !l) return;
+  const { act, value = "" } = b.dataset, v = l.view;
+  if (act === "up") return toOverview();
+  if (act === "rate" && l.at) return void (location.hash = anchorOf(l.at.clip, +value));
+  if (act === "rate") v.rate = +value;
+  else if (act === "size") v.size = value;
+  else if (act === "sort") v.down = v.sort === value && !v.down, v.sort = value;
+  else if (act === "open") v.open.delete(value) || v.open.add(value);
+  renderClips();
+}
+
+/** Go where the address says: to the streams of a clip, or to the overview. */
+async function navigate() {
+  const l = library;
+  if (!l) return;
+  const want = location.hash.slice(1), was = l.at, box = $("clips");
+  if (overview()) l.scroll = [box.scrollTop, scrollY];
+  l.at = null;
+  for (const clip of l.results.clips) for (const { rate } of clip.points) if (anchorOf(clip, rate) === want) l.at = { clip, rate };
+  // At another rate of the same clip, stay with the frame and the part of the picture.
+  const same = was && was.clip === l.at?.clip, { frame } = state;
+  trip.abort();
+  const { signal } = trip = new AbortController();
+  for (const s of state.sides.splice(0)) s.client.close();
+  if (!same) state.zoomed = false;
+  arrange();
+  say("");
+  if (!l.at) {
+    renderClips();
+    box.scrollTop = l.scroll[0];
+    scrollTo(0, l.scroll[1]);
+    return;
+  }
+  if (same) state.frame = frame;
+  else scrollTo(0, 0);
+  const { clip, rate } = l.at, p = clip.points.find((x) => x.rate === rate)!, encodes = p.b ? [p.a, p.b] : [p.a], problems: string[] = [];
+  const file = (path: string) => ({ name: path.split("/").pop()!, url: l.files + path });
+  const get = async (what: string, list: Carried[]) => {
+    if (!list.length || signal.aborted) return;
+    if (!problems.length) say(`Fetching ${what} of ${clip.name}…`);
+    try {
+      const files = await Promise.all(list.map((c) => fetched(c, signal)));
+      if (!signal.aborted) problems.push(...await take(files));
+    } catch (e) {
+      problems.push(`${messageOf(e)}.`);
+    }
+    if (!signal.aborted) say(problems.join(" "), problems.length > 0);
+  };
+  // The large ones last, as there is something to see before they are here.
+  await get(encodes.length > 1 ? "the streams" : "the stream", encodes.map((e) => file(e.stream)));
+  if (!state.sides.length) return;
+  await get("the trace", encodes.flatMap((e) => e.trace ? [file(e.trace)] : []));
+  if (clip.source && l.sources) await get("the source", [{ name: clip.name, url: l.sources + encodeURIComponent(clip.name) }]);
+}
+
+async function openLibrary(c: NonNullable<typeof carried.CLIPS>) {
+  say("Reading the results…");
+  try {
+    const results: Results = JSON.parse(await (await fetched({ name: "results", url: c.results })).data.text());
+    if (results.version !== RESULTS_VERSION) throw new Error(`the results are of version ${results.version}, this page reads version ${RESULTS_VERSION}`);
+    if (!results.clips.length) throw new Error("the results have no clips yet; reload once one is finished");
+    library = { results, files: c.files, sources: c.sources ?? "", view: firstView(results), at: null, scroll: [0, 0] };
+  } catch (e) {
+    return say(messageOf(e), true);
+  }
+  addEventListener("hashchange", navigate);
+  navigate();
+}
+
 // ---------- controls ----------
 
 function options(id: string, groups: Map<string, { key: string; label: string }[]>, first?: string) {
@@ -725,8 +857,10 @@ function renderNav() {
 
 function renderControls() {
   const any = state.sides.length > 0;
-  $("empty").hidden = any, $("work").hidden = !any, $("timeline").hidden = !any;
-  $("add-label").textContent = any ? "Add files" : "Choose files";
+  $("empty").hidden = any || !!library, $("work").hidden = !any, $("timeline").hidden = !any;
+  $("clips").hidden = !overview();
+  $("add-label").textContent = any ? "Add files" : library ? "Open files" : "Choose files";
+  renderCrumb();
   $("views").hidden = $("ov-diff-l").hidden = !comparing();
   const chip = (tag: string, text: string) => `<span class="chip">${tag ? `<b>${tag}</b>` : ""}<span>${text}</span><button type="button" data-remove="${tag || "A"}" aria-label="Close ${esc(text)}">×</button></span>`;
   $("files").innerHTML = state.sides.map((s) => chip(s.tag, esc(s.name) + (s.traceName ? ` <small>+ ${esc(s.traceName)}</small>` : ""))).join("") +
@@ -773,6 +907,8 @@ function connect() {
     const b = (e.target as HTMLElement).closest<HTMLElement>("[data-remove]");
     if (b) remove(b.dataset.remove!);
   });
+
+  for (const id of ["clips", "crumb"]) $(id).addEventListener("click", clipsClick);
 
   click("prev", () => step(-1)), click("next", () => step(1));
   input("frame-no").addEventListener("change", () => go(Math.round(+input("frame-no").value) || 0));
@@ -890,19 +1026,19 @@ function key(e: KeyboardEvent) {
 
 /** A file the page brings along: fetched from the server that sent it, or gzipped and in base64 inside it. */
 type Carried = { name: string; url: string } | { name: string; gz: string };
-const carried = globalThis as { PRELOAD?: Carried[]; EXAMPLE?: Carried[] };
+const carried = globalThis as { PRELOAD?: Carried[]; EXAMPLE?: Carried[]; CLIPS?: { results: string; files: string; sources?: string } };
 
-async function fetched(c: Carried): Promise<Named> {
+const unzipped = (b: Blob) => new Response(b.stream().pipeThrough(new DecompressionStream("gzip"))).blob();
+async function fetched(c: Carried, signal?: AbortSignal): Promise<Named> {
   if ("url" in c) {
-    const r = await fetch(c.url);
+    const r = await fetch(c.url, { signal });
     if (!r.ok) throw new Error(`${c.name}: the server answered ${r.status}`);
-    return { name: c.name, data: await r.blob() };
+    const data = await r.blob();
+    return c.name.endsWith(".gz") ? { name: c.name.slice(0, -3), data: await unzipped(data) } : { name: c.name, data };
   }
-  const raw = Uint8Array.from(atob(c.gz), (x) => x.charCodeAt(0));
-  const data = await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"))).blob();
-  return { name: c.name, data };
+  return { name: c.name, data: await unzipped(new Blob([Uint8Array.from(atob(c.gz), (x) => x.charCodeAt(0))])) };
 }
-const bring = (l: Carried[]) => Promise.all(l.map(fetched)).then(load).catch((e) => say(messageOf(e), true));
+const bring = (l: Carried[]) => Promise.all(l.map((c) => fetched(c))).then(load).catch((e) => say(messageOf(e), true));
 
 readTheme();
 connect();
@@ -914,3 +1050,4 @@ if (carried.EXAMPLE) {
   click("example", () => bring(carried.EXAMPLE!));
 }
 if (carried.PRELOAD) bring(carried.PRELOAD);
+if (carried.CLIPS) openLibrary(carried.CLIPS);

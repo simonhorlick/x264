@@ -3,7 +3,7 @@
   --page:#f3f4f6; --surface:#fcfcfd; --raise:#ffffff;
   --ink:#111519; --ink-2:#474e57; --muted:#6b727b;
   --grid:#e3e5e9; --axis:#c3c7cd; --border:rgba(17,21,25,.14); --wash:rgba(17,21,25,.055); --sel:rgba(17,21,25,.10);
-  --stage:#17191c; --bad:#b3261e;
+  --stage:#17191c; --bad:#b3261e; --less:#2a78d6; --more:#e34948;
   --g0:#2a78d6; --g1:#eb6834; --g2:#1baf7a; --g3:#eda100; --g4:#e87ba4; --g5:#008300; --g6:#a2a7af;
   --f-body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
   --f-mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
@@ -14,7 +14,7 @@
     --page:#0d0f11; --surface:#191b1e; --raise:#202327;
     --ink:#eef0f2; --ink-2:#bcc2c9; --muted:#8b929b;
     --grid:#2a2d32; --axis:#3b3f45; --border:rgba(255,255,255,.13); --wash:rgba(255,255,255,.06); --sel:rgba(255,255,255,.13);
-    --stage:#050607; --bad:#ff8a80;
+    --stage:#050607; --bad:#ff8a80; --less:#3987e5; --more:#e66767;
     --g0:#3987e5; --g1:#d95926; --g2:#199e70; --g3:#c98500; --g4:#d55181; --g5:#008300; --g6:#6a7078;
     color-scheme:dark;
   }
@@ -23,7 +23,7 @@
   --page:#0d0f11; --surface:#191b1e; --raise:#202327;
   --ink:#eef0f2; --ink-2:#bcc2c9; --muted:#8b929b;
   --grid:#2a2d32; --axis:#3b3f45; --border:rgba(255,255,255,.13); --wash:rgba(255,255,255,.06); --sel:rgba(255,255,255,.13);
-  --stage:#050607; --bad:#ff8a80;
+  --stage:#050607; --bad:#ff8a80; --less:#3987e5; --more:#e66767;
   --g0:#3987e5; --g1:#d95926; --g2:#199e70; --g3:#c98500; --g4:#d55181; --g5:#008300; --g6:#6a7078;
   color-scheme:dark;
 }
@@ -157,9 +157,50 @@ table.t .sw{margin-right:7px}
 .levels.w8{grid-template-columns:repeat(8,auto)}.levels.w4{grid-template-columns:repeat(4,auto)}.levels.w2{grid-template-columns:repeat(2,auto)}
 .levels .z{color:var(--axis)}
 
+.crumb{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;min-width:0;font-size:13px}
+.crumb b{font-weight:600;overflow-wrap:anywhere}
+.clips{display:flex;flex-direction:column;gap:14px;min-width:0}
+.clips>*{flex:none}
+.clips h2{font-size:14px;font-weight:600}
+.intro{display:flex;flex-direction:column;gap:6px}
+.intro h2{font-family:var(--f-head);font-size:24px;line-height:1.2}
+.cfg{display:flex;flex-direction:column;gap:3px}
+.cfg div{display:flex;gap:8px;align-items:baseline}
+.cfg b{font-family:var(--f-mono);font-size:12px;font-weight:500;background:var(--ink);color:var(--page);border-radius:2px;padding:0 5px}
+.cfg dd{min-width:0;overflow-wrap:anywhere}
+.cfg small{color:var(--muted);margin-left:6px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:10px}
+.tile{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
+.tile h3{font-size:12.5px;font-weight:500;color:var(--ink-2)}
+.tile strong{font-size:26px;font-weight:600;line-height:1.25}
+.tile p{font-size:12px;color:var(--muted)}
+.pair{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start}
+.pair>*{flex:1 1 420px}
+.box{padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.clips table.t td{vertical-align:middle}
+.clips table.t .b{width:120px;min-width:90px;padding-left:12px}
+.clips table.t th button{border:0;background:none;padding:0;cursor:pointer;color:inherit;white-space:nowrap}
+.clips table.t th button:hover,.clips table.t th[aria-sort$="ending"]{color:var(--ink)}
+.clips table.t a{color:inherit;text-decoration-color:var(--axis);text-underline-offset:3px}
+.clips table.t a:hover{text-decoration-color:currentColor}
+.clips table.t tbody tr:hover td{background:var(--wash)}
+.name{white-space:nowrap}
+.name small{margin-left:6px}
+.more{border:0;background:none;padding:0;width:18px;cursor:pointer;color:var(--muted);font-size:11px}
+tr.rate .name{padding-left:18px}
+tr.rate td{color:var(--ink-2)}
+.b .mbbar{height:7px}
+.b .mbbar+.mbbar{margin-top:2px}
+.dbar{position:relative;display:block;height:8px;background:linear-gradient(var(--axis),var(--axis)) 50%/1px 100% no-repeat}
+.dbar i{position:absolute;top:0;bottom:0}
+.dbar .less{right:50%;background:var(--less);border-radius:3px 0 0 3px}
+.dbar .up{left:50%;background:var(--more);border-radius:0 3px 3px 0}
+.clips ul{margin:0;padding-left:18px;font-size:12.5px;color:var(--ink-2)}
+
 @media (min-width:921px){
   html,body{height:100%}
   .app{height:100%;padding-block:10px 12px}
+  .clips{flex:1 1 0;min-height:0;overflow-y:auto}
   .work{flex:1 1 0;min-height:360px;grid-template-columns:minmax(0,1fr) minmax(360px,30%)}
   .viewer,.side{min-height:0}
   .stage{flex:1 1 0;aspect-ratio:auto;min-height:0}
