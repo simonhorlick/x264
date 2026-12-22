@@ -1,6 +1,6 @@
 // Bundles the web page into a single HTML file that also works from a local disk.
-//   deno task build [--example a.264[,b.264,a.x264t,...]] [--fragment] [-o out.html]
-// --example puts small files inside the page, --fragment leaves out <html> and <head> for hosts that add their own.
+//   deno task build [--example a.264[,b.264,a.x264t,...]] [--open] [--fragment] [-o out.html]
+// --example puts small files inside the page, --open shows them from the start, --fragment leaves out <html> and <head> for hosts that add their own.
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -35,16 +35,17 @@ export async function buildPage(globals: Record<string, unknown> = {}, fragment 
 }
 
 if (import.meta.main) {
-  let out = join(root, "dist", "analyser.html"), fragment = false, files: string[] = [];
+  let out = join(root, "dist", "analyser.html"), fragment = false, open = false, files: string[] = [];
   for (let i = 0; i < Deno.args.length; i++) {
     const a = Deno.args[i];
     if (a === "-o") out = Deno.args[++i];
     else if (a === "--fragment") fragment = true;
+    else if (a === "--open") open = true;
     else if (a === "--example") files = Deno.args[++i].split(",");
     else throw new Error(`unknown argument ${a}`);
   }
-  const EXAMPLE = await Promise.all(files.map(async (f) => ({ name: basename(f), gz: await gzip(await Deno.readFile(f)) })));
-  const page = await buildPage(files.length ? { EXAMPLE } : {}, fragment);
+  const carried = await Promise.all(files.map(async (f) => ({ name: basename(f), gz: await gzip(await Deno.readFile(f)) })));
+  const page = await buildPage(files.length ? { [open ? "PRELOAD" : "EXAMPLE"]: carried } : {}, fragment);
   await Deno.mkdir(dirname(out), { recursive: true });
   await Deno.writeTextFile(out, page);
   console.log(`${out}: ${(page.length / 1024).toFixed(0)} KiB`);

@@ -2,10 +2,12 @@
 // frame, that the bit ledger closes, that the parsed decisions equal the
 // encoder's own record, and that the reconstructed samples equal ffmpeg's.
 // Checks that the rest of the trace is consistent with the stream and itself.
-// Also checks that tracing leaves the stream unchanged.
+// Also checks that tracing leaves the stream unchanged, and that comparing two
+// streams finds the differences there are and no others.
 //
 //   deno task test [clip.y4m ...]        clips default to $X264_CLIPS/*_cif.y4m
 import { createHash } from "node:crypto";
+import { compareSignatures, DIFF_KINDS, signature } from "../src/diff.ts";
 import { Reconstructor } from "../src/recon.ts";
 import { type PicInfo, Stream } from "../src/stream.ts";
 import { Trace, type TraceFrame } from "../src/trace.ts";
@@ -75,6 +77,14 @@ const CASES: [string, string][] = [
   ["film grain tune", "--tune grain"],
 ];
 if (await exists(ROOT + "encoder/mvtrellis.c")) CASES.push(["mv trellis", "--mv-trellis"]);
+
+// Without rate-distortion decisions x264 decides the same whatever the entropy coder. The second
+// pair keeps frame types and reference lists alike, so that an index means the same in both.
+const FIXED = "--b-adapt 0 --scenecut 0 --weightp 0";
+const PAIRS: [string, string, string][] = [
+  ["entropy coders", "--preset ultrafast --8x8dct --bframes 3 --qp 26", "--preset ultrafast --8x8dct --bframes 3 --qp 26 --cabac"],
+  ["subme", FIXED, `${FIXED} --subme 4`],
+];
 
 const UNSUPPORTED: [string, string][] = [
   ["interlaced", "--tff"],
@@ -260,6 +270,50 @@ for (const [name, opts] of CASES) {
     runs++;
   }
   console.log(`${bad.length ? "FAIL" : "ok  "}  ${name}${opts ? `  (${opts})` : ""}`);
+  for (const b of bad.slice(0, 6)) console.log(`        ${b.replace(CLIPS + "/", "")}`);
+  if (bad.length) failures++;
+}
+
+/** The kind of difference of every macroblock, per frame in display order. */
+function diffFrames(a: Stream, b: Stream): Uint8Array[] {
+  const sig = (s: Stream, id: number) => signature(s.decode(id, { coefs: true }), (i) => s.pics[i].display);
+  return a.order.map((id, f) => compareSignatures(sig(a, id), sig(b, b.order[f])).kinds);
+}
+
+for (const [name, optsA, optsB] of PAIRS) {
+  if (only && !name.includes(only)) continue;
+  const bad: string[] = [], counts = DIFF_KINDS.map(() => 0);
+  for (const clip of clips) {
+    const args = (o: string, f: string) => [...o.split(" "), "--frames", FRAMES, "--quiet", "--no-progress", "--dump-trace", `${tmp}/${f}.x264t`, "-o", `${tmp}/${f}.264`, clip];
+    try {
+      await x264(args(optsA, "a")), await x264(args(optsB, "b"));
+      const [a, b] = ["a", "b"].map((f) => new Stream(Deno.readFileSync(`${tmp}/${f}.264`))), trace = new Trace(Deno.readFileSync(`${tmp}/a.x264t`));
+      if (a.pics.length !== b.pics.length) throw new Error("the streams differ in length");
+      diffFrames(a, b).forEach((kinds, f) => {
+        kinds.forEach((k) => counts[k]++);
+        if (optsA.includes("ultrafast")) {
+          const mb = kinds.findIndex((k) => k > 0);
+          if (mb >= 0) bad.push(`${clip} frame ${f} mb ${mb}: ${DIFF_KINDS[kinds[mb]]} differs`);
+          return;
+        }
+        // A's trace against B's picture is a second opinion that shares no code with the signatures.
+        const other = b.decode(b.order[f]).pic, listed = trace.compare(trace.frames[a.order[f]], other, Infinity);
+        const differ = new Set<number>();
+        for (const l of listed) {
+          const mb = parseInt(l.slice(3));
+          // The QP of a block without coefficients is not a decision.
+          if (!/\) qp:/.test(l) || other.cbp[mb] || other.cls[mb] === 2) differ.add(mb);
+        }
+        kinds.forEach((k, mb) => {
+          if (DIFF_KINDS[k] !== "residual" && differ.has(mb) !== k > 0) bad.push(`${clip} frame ${f} mb ${mb}: compared as ${DIFF_KINDS[k]}, the trace says otherwise`);
+        });
+      });
+    } catch (e) {
+      bad.push(`${clip}: ${(e as Error).message}`);
+    }
+    runs += 2;
+  }
+  console.log(`${bad.length ? "FAIL" : "ok  "}  compare ${name}  (${DIFF_KINDS.map((k, i) => `${k} ${counts[i]}`).join(", ")})`);
   for (const b of bad.slice(0, 6)) console.log(`        ${b.replace(CLIPS + "/", "")}`);
   if (bad.length) failures++;
 }

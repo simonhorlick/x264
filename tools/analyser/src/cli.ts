@@ -1,7 +1,7 @@
 import { CLASS_NAMES, K_NAMES } from "./pic.ts";
 import { Stream } from "./stream.ts";
 import { GROUPS, mbBits, summarise } from "./summary.ts";
-import { Trace } from "./trace.ts";
+import { COST_NAMES, Trace } from "./trace.ts";
 
 const USAGE = `usage: analyse <stream.264> [options]
   --trace <file>     check the stream against an x264 --dump-trace file
@@ -59,6 +59,17 @@ if (mbSpec) {
     if (tf.look!.hasCosts) {
       console.log(`lookahead: intra cost ${look.intraCost}, cost ${look.interCost} using ${["intra", "list 0", "list 1", "both lists"][look.lists]}` +
         `, references ${tf.look!.distL0} back and ${tf.look!.distL1} ahead`);
+    }
+  }
+  const an = tf && trace!.analysisMb(tf, mb);
+  if (an) {
+    console.log(`analysis: a bit is worth ${an.lambda} SATD or ${an.lambda2.toFixed(1)} squared error; error before deblocking ${an.ssd[0]} luma, ${an.ssd[1]} chroma`);
+    const cost = (row: Int32Array | null, i: number) => (row && row[i] >= 0 ? String(row[i]) : "-").padStart(12);
+    if (an.satd || an.rd) {
+      console.log("mode tried".padEnd(12) + "SATD cost".padStart(12) + "RD cost".padStart(12));
+      COST_NAMES.forEach((name, i) => {
+        if ([an.satd, an.rd].some((r) => r && r[i] >= 0)) console.log(name.padEnd(12) + cost(an.satd, i) + cost(an.rd, i));
+      });
     }
   }
   Deno.exit(0);
