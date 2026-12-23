@@ -1643,6 +1643,7 @@ x264_t *x264_encoder_open( x264_param_t *param, void *api )
           || h->param.rc.b_mb_tree
           || h->param.analyse.i_weighted_pred );
     h->frames.b_have_lowres |= h->param.rc.b_stat_read && h->param.rc.i_vbv_buffer_size > 0;
+    h->frames.b_have_lowres |= h->param.analyse.b_mv_trellis;
     h->frames.b_have_sub8x8_esa = !!(h->param.analyse.inter & X264_ANALYSE_PSUB8x8);
 
     h->frames.i_last_idr =

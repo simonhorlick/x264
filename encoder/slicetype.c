@@ -821,7 +821,8 @@ static void slicetype_slice_cost( x264_slicetype_slice_t *s )
 
     /* The edge mbs seem to reduce the predictive quality of the
      * whole frame's score, but are needed for a spatial distribution. */
-    int do_edges = h->param.rc.b_mb_tree || h->param.rc.i_vbv_buffer_size || h->mb.i_mb_width <= 2 || h->mb.i_mb_height <= 2;
+    int do_edges = h->param.rc.b_mb_tree || h->param.rc.i_vbv_buffer_size || h->thread[0]->mvtrellis ||
+                   h->mb.i_mb_width <= 2 || h->mb.i_mb_height <= 2;
 
     int start_y = X264_MIN( h->i_threadslice_end - 1, h->mb.i_mb_height - 2 + do_edges );
     int end_y = X264_MAX( h->i_threadslice_start, 1 - do_edges );
@@ -1896,8 +1897,9 @@ void x264_slicetype_decide( x264_t *h )
         brefs++;
     }
 
-    /* calculate the frame costs ahead of time for x264_rc_analyse_slice while we still have lowres */
-    if( h->param.rc.i_rc_method != X264_RC_CQP )
+    /* calculate the frame costs ahead of time for x264_rc_analyse_slice while we still have lowres,
+     * and the MVs of all frames for mv-trellis (even if it's off at the moment, as this is ahead of the encoder) */
+    if( h->param.rc.i_rc_method != X264_RC_CQP || h->thread[0]->mvtrellis )
     {
         x264_mb_analysis_t a;
         int p0, p1, b;
@@ -1914,12 +1916,12 @@ void x264_slicetype_decide( x264_t *h )
 
         slicetype_frame_cost( h, &a, frames, p0, p1, b );
 
-        if( (p0 != p1 || bframes) && h->param.rc.i_vbv_buffer_size )
+        if( (p0 != p1 || bframes) && (h->param.rc.i_vbv_buffer_size || h->thread[0]->mvtrellis) )
         {
             /* We need the intra costs for row SATDs. */
             slicetype_frame_cost( h, &a, frames, b, b, b );
 
-            /* We need B-frame costs for row SATDs. */
+            /* We need B-frame costs for row SATDs, and their MVs for mv-trellis. */
             p0 = 0;
             for( b = 1; b <= bframes; b++ )
             {

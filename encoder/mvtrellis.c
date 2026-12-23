@@ -42,7 +42,13 @@
  *   used as A by its right neighbour, and only the bottomleft one is used as B and C by the row below.
  *
  * - In addition to the results of the regular motion search, the candidates of the trellis and the neighbours get
- *   considered for all partition shapes. */
+ *   considered for all partition shapes.
+ *
+ * The trellis can't see the effect on the frame as a whole. In a pan over a flat area, zero motion isn't much worse
+ * than the right one for any single mb, and it's what skip and direct start out with at the top of a frame, since there
+ * are no neighbours yet. From there it gets inherited by one mb after the other, as none of them gains enough from
+ * putting it right, until most of the frame stands still. So the motion that most of the frame has in common according
+ * to the lookahead gets treated separately, see mvt_init_pan and mvt_pan_penalty. */
 
 /* Costs are in units of 1/256 bit, as the lambda may differ between the mbs of a path. */
 #define MVT_COST_MAX  (1<<28)
@@ -52,6 +58,14 @@
 #define MVT_BEAM_SIZE 2 /* sets of motion per partition shape that get RD-checked */
 #define MVT_BI_CANDS  3 /* candidates per list and partition that are paired up for bipred */
 #define MVT_RD_THRESH (6*256)
+
+/* Pans */
+#define MVT_PAN_SHARE     20       /* percentage of the frame that has to move alike */
+#define MVT_PAN_TEXTURE   12       /* min intra cost of the blocks that count. The lookahead gives plain ones 9. */
+#define MVT_PAN_TOLERANCE 3        /* qpel */
+#define MVT_PAN_THRESH    (8*256)  /* a mb isn't part of the pan if other motion is better by more than this */
+#define MVT_PAN_BITS      (64*256) /* cost of leaving the pan in the top row of a B-frame */
+#define MVT_STATIC_BITS   (18*256) /* cost of a static corner of a mb that's the colocated one in B-frames */
 
 /* Weights of the cost of the remainder of the row and of the row below, in 1/256.
  * In P-frames the next mb is often partitioned or intra, which makes the prediction of its cost less reliable. */
@@ -150,6 +164,12 @@ struct x264_mvtrellis_t
     int refs[2][MVT_MAX_REFS];
     uint16_t *mvd_bits;
     mvt_pool_t *pool;
+
+    int i_pan_frame;             /* the frame that the following belongs to */
+    int16_t (*lowres_mvs[2])[2]; /* the lookahead's MVs for the first ref of each list, or NULL */
+    mvt_motion_t pan[2];         /* ref is -1 if there's none */
+    int i_pan_bits;              /* cost of leaving the pan in the current mb */
+    int i_static_bits;           /* cost of a static corner in the current mb */
 
     int i_base_penalty;     /* -1: not calculated yet */
     int part_base[4];
@@ -618,16 +638,11 @@ static void mvt_search_mb( x264_t *h, mvt_mb_t *mb, const mvt_motion_t *a )
             ADD_MVC( mb->top[l].ref == i_ref, mb->top[l].mv );
             ADD_MVC( mb->topright[l].ref == i_ref, mb->topright[l].mv );
             ADD_MVC( i, mb->me_mv[l][0] );
-            if( !i_ref && h->frames.b_have_lowres )
+            if( !i_ref && t->lowres_mvs[l] )
             {
-                int idx = l ? h->fref[1][0]->i_frame-h->fenc->i_frame-1
-                            : h->fenc->i_frame-h->fref[0][0]->i_frame-1;
-                if( idx <= h->param.i_bframe && h->fenc->lowres_mvs[l][idx][0][0] != 0x7fff )
-                {
-                    int16_t (*lowres_mv)[2] = &h->fenc->lowres_mvs[l][idx][mb->i_mb_xy];
-                    ADD_MVC( 1, (M32( lowres_mv[0] )*2)&0xfffeffff );
-                    ADD_MVC( mb->i_mb_x < h->mb.i_mb_width-1, (M32( lowres_mv[1] )*2)&0xfffeffff );
-                }
+                int16_t (*lowres_mv)[2] = &t->lowres_mvs[l][mb->i_mb_xy];
+                ADD_MVC( 1, (M32( lowres_mv[0] )*2)&0xfffeffff );
+                ADD_MVC( mb->i_mb_x < h->mb.i_mb_width-1, (M32( lowres_mv[1] )*2)&0xfffeffff );
             }
 #undef ADD_MVC
             if( h->fref[0][0]->i_ref[0] > 0 )
@@ -675,6 +690,91 @@ static void mvt_search_mb( x264_t *h, mvt_mb_t *mb, const mvt_motion_t *a )
             }
         }
     }
+}
+
+/* Get the motion that most of the frame has in common: the most frequent one of a sample of the lookahead's MVs. */
+static void mvt_init_pan( x264_t *h )
+{
+    x264_mvtrellis_t *t = h->mvtrellis;
+    int i_mbs = h->mb.i_mb_count;
+    if( t->i_pan_frame == h->fenc->i_frame )
+        return;
+    t->i_pan_frame = h->fenc->i_frame;
+    for( int l = 0; l < 2; l++ )
+    {
+        t->lowres_mvs[l] = NULL;
+        t->pan[l].ref = -1;
+        t->pan[l].mv = 0;
+        if( !h->i_ref[l] )
+            continue;
+        int i_dist = abs( h->fref[l][0]->i_frame - h->fenc->i_frame );
+        if( i_dist > h->param.i_bframe+1 || h->fenc->lowres_mvs[l][i_dist-1][0][0] == 0x7fff )
+            continue;
+
+        int16_t (*mvs)[2] = t->lowres_mvs[l] = h->fenc->lowres_mvs[l][i_dist-1];
+        int16_t *pan = mvs[0];
+        int i_best = 0;
+        for( int i = 0; i < 32; i++ )
+        {
+            int16_t *mv = mvs[(2*i+1)*i_mbs/64];
+            int i_count = 0;
+            /* The MVs of plain blocks are only copied from the ones below. */
+            for( int j = 0; j < i_mbs; j++ )
+                i_count += h->fenc->i_intra_cost[j] >= MVT_PAN_TEXTURE && abs( mvs[j][0] - mv[0] ) <= 1 && abs( mvs[j][1] - mv[1] ) <= 1;
+            if( i_count > i_best )
+            {
+                i_best = i_count;
+                pan = mv;
+            }
+        }
+        /* The lookahead uses half the resolution. Zero motion has to be out of tolerance. */
+        if( i_best*100 >= i_mbs*MVT_PAN_SHARE && 2*X264_MAX( abs( pan[0] ), abs( pan[1] ) ) > MVT_PAN_TOLERANCE )
+        {
+            t->pan[l].ref = 0;
+            t->pan[l].mv = pack16to32_mask( 2*pan[0], 2*pan[1] );
+        }
+    }
+}
+
+/* Is the current mb likely to be part of the pan? */
+static int mvt_mb_in_pan( x264_t *h )
+{
+    x264_mvtrellis_t *t = h->mvtrellis;
+    mvt_mb_t *mb = &t->row[0][h->mb.i_mb_x];
+    mvt_motion_t own[2] = { { 0, t->pan[0].ref }, { 0, t->pan[1].ref } };
+    int i_pan, i_own, i_ssd;
+    int i_still = 0, i_total = 0;
+    int b_in_range = 1;
+    if( t->pan[0].ref < 0 && t->pan[1].ref < 0 )
+        return 0;
+
+    for( int l = 0; l < 2; l++ )
+    {
+        if( t->pan[l].ref < 0 )
+            continue;
+        int i_mvx = MVX(t->pan[l].mv), i_mvy = MVY(t->pan[l].mv);
+        own[l].mv = mb->me_mv[l][0];
+        b_in_range &= i_mvx >= mb->mv_min[0] && i_mvx <= mb->mv_max[0] && i_mvy >= mb->mv_min[1] && i_mvy <= mb->mv_max[1];
+        for( int y = h->mb.i_mb_y; y <= X264_MIN( h->mb.i_mb_y+1, h->mb.i_mb_height-1 ); y++ )
+            for( int x = X264_MAX( h->mb.i_mb_x-1, 0 ); x <= X264_MIN( h->mb.i_mb_x+1, h->mb.i_mb_width-1 ); x++ )
+            {
+                int16_t *mv = t->lowres_mvs[l][x + y*h->mb.i_mb_stride];
+                i_still += abs( mv[0] ) <= 1 && abs( mv[1] ) <= 1 && (abs( 2*mv[0] - i_mvx ) > 2 || abs( 2*mv[1] - i_mvy ) > 2);
+                i_total++;
+            }
+    }
+
+    /* There may be something in front that doesn't move on the screen, e.g. a border, or a person that the camera
+     * follows. The MVs of the lookahead tell that even in flat areas, as they are predicted from the ones below. */
+    if( 2*i_still >= i_total )
+        return 0;
+    /* If the pan points out of the picture there's nothing to compare. */
+    if( !b_in_range )
+        return 1;
+    /* Anything else has to show in the result of the motion search. */
+    mvt_dist_16x16( h, mb, t->pan, &i_pan, &i_ssd );
+    mvt_dist_16x16( h, mb, own, &i_own, &i_ssd );
+    return i_pan - i_own <= MVT_PAN_THRESH;
 }
 
 static void mvt_add_cand( x264_t *h, mvt_mb_t *mb, const mvt_motion_t *m )
@@ -741,6 +841,7 @@ static void mvt_init_cands( x264_t *h, mvt_mb_t *mb, int b_left, int b_right )
             ADD_CAND( mb->top[l].ref == m[l].ref, mb->top[l].mv );
             ADD_CAND( mb->topright[l].ref == m[l].ref, mb->topright[l].mv );
             ADD_CAND( 1, 0 );
+            ADD_CAND( t->pan[l].ref == m[l].ref, t->pan[l].mv );
 #undef ADD_CAND
         }
         if( h->sh.i_type == SLICE_TYPE_B )
@@ -770,6 +871,8 @@ static void mvt_init_cands( x264_t *h, mvt_mb_t *mb, int b_left, int b_right )
                 mvt_add_cand( h, mb, m );
             }
         mvt_add_cand( h, mb, zero );
+        if( t->pan[0].ref >= 0 && t->pan[1].ref >= 0 )
+            mvt_add_cand( h, mb, t->pan );
         if( b_left && mb[-1].est[0].ref >= 0 && mb[-1].est[1].ref >= 0 )
             mvt_add_cand( h, mb, mb[-1].est );
         if( mb->top[0].ref >= 0 && mb->top[1].ref >= 0 )
@@ -943,6 +1046,7 @@ static void mvt_analyse_init( x264_t *h, int b_mbrd )
         t->i_mb_x_start = i_mb_x;
         t->i_mb_x_end = X264_MIN( h->mb.i_mb_width, i_mb_x + i_mbs );
         i_mbs -= t->i_mb_x_end - i_mb_x;
+        mvt_init_pan( h );
         mvt_init_row( h, 0, h->mb.i_mb_y );
         t->i_below_end = X264_MIN( h->mb.i_mb_width, i_mbs );
         /* The left part of the row below would depend on another slice, and the motion search needs the zero vector. */
@@ -965,6 +1069,15 @@ static void mvt_analyse_init( x264_t *h, int b_mbrd )
         t->part_base[i] = -1;
         t->penalty_cache[i].b_valid = 0;
     }
+
+    /* The top row of a slice matters if there's another one to inherit its motion, and static mbs do if there are
+     * B-frames still to come that have this frame as their future ref. */
+    int b_top = h->sh.i_type == SLICE_TYPE_B && !(h->mb.i_neighbour & MB_TOP)
+                && h->sh.i_last_mb - h->sh.i_first_mb + 1 >= 2*h->mb.i_mb_width;
+    int b_col = h->fdec->b_kept_as_ref && h->fenc->i_frame - h->fref[0][0]->i_frame > 1;
+    int b_pan = (b_top || b_col) && mvt_mb_in_pan( h );
+    t->i_pan_bits = b_pan && b_top ? MVT_PAN_BITS : 0;
+    t->i_static_bits = b_pan && b_col ? MVT_STATIC_BITS : 0;
 }
 
 /****************************************************************************
@@ -984,6 +1097,27 @@ static int mvt_motion_penalty( x264_t *h, const mvt_motion_t *a, const mvt_motio
     memcpy( t->penalty_cache[idx].b, b, sizeof(t->penalty_cache[idx].b) );
     t->penalty_cache[idx].i_cost = mvt_cost_row( h, h->mb.i_mb_x, a ) + mvt_cost_below( h, h->mb.i_mb_x, b );
     return t->penalty_cache[idx].i_cost;
+}
+
+/* Does the motion follow the pan? It's sufficient if one list does and the other one isn't used. If there's no pan in a
+ * list, anything goes. */
+static int mvt_follows_pan( x264_mvtrellis_t *t, const mvt_motion_t *m )
+{
+    for( int l = 0; l < 2; l++ )
+        if( t->pan[l].ref >= 0 && m[l].ref >= 0 && (m[l].ref || abs( MVX(m[l].mv) - MVX(t->pan[l].mv) ) > MVT_PAN_TOLERANCE
+                                                             || abs( MVY(m[l].mv) - MVY(t->pan[l].mv) ) > MVT_PAN_TOLERANCE) )
+            return 0;
+    return m[0].ref >= 0 || m[1].ref >= 0;
+}
+
+/* Cost of not following the pan, given the motion of the top right or bottom left block of the current mb.
+ * In the top row of a B-frame, the next mb inherits the former, and from there the rest of the frame does.
+ * In the future ref of B-frames, static blocks force zero motion on their direct blocks (colZeroFlag). */
+static int mvt_pan_penalty( x264_mvtrellis_t *t, const mvt_motion_t *m, int b_topright )
+{
+    int l = m[0].ref < 0;
+    int b_static = !m[l].ref && abs( MVX(m[l].mv) ) <= 1 && abs( MVY(m[l].mv) ) <= 1;
+    return (b_topright && !mvt_follows_pan( t, m ) ? t->i_pan_bits : 0) + (b_static ? t->i_static_bits : 0);
 }
 
 /* The candidate with the least effect on later mbs. */
@@ -1036,7 +1170,8 @@ static int mv_trellis_penalty( x264_t *h )
         const mvt_motion_t *base = mvt_base_motion( &t->row[0][h->mb.i_mb_x] );
         t->i_base_penalty = mvt_motion_penalty( h, base, base );
     }
-    return x264_clip3( mvt_motion_penalty( h, m[0], m[1] ) - t->i_base_penalty, 0, 256*256 );
+    return x264_clip3( mvt_motion_penalty( h, m[0], m[1] ) - t->i_base_penalty, 0, 256*256 )
+           + mvt_pan_penalty( t, m[0], 1 ) + mvt_pan_penalty( t, m[1], 0 );
 }
 
 /****************************************************************************
@@ -1121,7 +1256,9 @@ static void mvt_pool_init( x264_t *h, x264_mb_analysis_t *a )
         }
 }
 
-/* Effect of a partition on later mbs, relative to the best candidate of the trellis. */
+/* Effect of a partition on later mbs, relative to the best candidate of the trellis.
+ * The cost of not following the pan is only included for the top right corner in B-frames, the rest is up to the RD
+ * check. */
 static int mvt_part_penalty( x264_t *h, const mvt_motion_t *m, int b_corner )
 {
     x264_mvtrellis_t *t = h->mvtrellis;
@@ -1132,7 +1269,7 @@ static int mvt_part_penalty( x264_t *h, const mvt_motion_t *m, int b_corner )
         const mvt_motion_t *base = mvt_base_motion( &t->row[0][i_mb_x] );
         t->part_base[b_corner] = PENALTY( base );
     }
-    return PENALTY( m ) - t->part_base[b_corner];
+    return PENALTY( m ) - t->part_base[b_corner] + (h->sh.i_type == SLICE_TYPE_B && b_corner&1 ? mvt_pan_penalty( t, m, 1 ) : 0);
 #undef PENALTY
 }
 
@@ -1287,6 +1424,15 @@ static x264_me_t *mvt_part_me( x264_mb_analysis_t *a, int i_partition, int i_lis
            i_partition == D_8x16  ? &lX->me8x16[i] : &lX->me8x8[i];
 }
 
+/* Does the 16x16 bipred motion follow the pan where that matters? In flat areas the SATD refinement would shorten the
+ * MVs, as it doesn't know the cost of leaving the pan. */
+static int mvt_keep_bi16x16( x264_t *h, x264_mb_analysis_t *a )
+{
+    x264_mvtrellis_t *t = h->mvtrellis;
+    mvt_motion_t m[2] = { { M32( a->l0.bi16x16.mv ), a->l0.bi16x16.i_ref }, { M32( a->l1.bi16x16.mv ), a->l1.bi16x16.i_ref } };
+    return t && t->b_active && t->i_pan_bits && mvt_follows_pan( t, m );
+}
+
 /* RD-check a set of motion, and replace the best one found so far for the same shape if it's better. */
 static void mvt_rd_check( x264_t *h, x264_mb_analysis_t *a, int i_partition, const mvt_parts_t *parts )
 {
@@ -1372,7 +1518,7 @@ static void mvt_rd_check( x264_t *h, x264_mb_analysis_t *a, int i_partition, con
                 x264_mb_predict_mv( h, l, mvt_part[i_shape][i].i4, mvt_part[i_shape][i].w, me->mvp );
                 me->cost_mv = a->p_cost_mv[me->mv[0]-me->mvp[0]] + a->p_cost_mv[me->mv[1]-me->mvp[1]];
             }
-    if( h->mb.i_type == B_BI_BI && i_partition == D_16x16 )
+    if( h->mb.i_type == B_BI_BI && i_partition == D_16x16 && !mvt_keep_bi16x16( h, a ) )
     {
         x264_me_refine_bidir_satd( h, &a->l0.bi16x16, &a->l1.bi16x16, h->mb.bipred_weight[a->l0.bi16x16.i_ref][a->l1.bi16x16.i_ref] );
         analyse_update_cache( h, a );
