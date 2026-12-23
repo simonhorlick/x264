@@ -3465,6 +3465,12 @@ int     x264_encoder_encode( x264_t *h,
         x264_pthread_mutex_unlock( &h->lookahead->ifbuf.mutex );
     }
 
+    /* If applicable, wait for previous frame reconstruction to finish.
+     * The lookahead uses the context of the first slice, so this can't be left until later. */
+    if( h->param.b_sliced_threads )
+        if( threadpool_wait_all( h ) < 0 )
+            return -1;
+
     h->i_frame++;
     /* 3: The picture is analyzed in the lookahead */
     if( !h->frames.current[0] )
@@ -3476,11 +3482,6 @@ int     x264_encoder_encode( x264_t *h,
     /* ------------------- Get frame to be encoded ------------------------- */
     /* 4: get picture to encode */
     h->fenc = x264_frame_shift( h->frames.current );
-
-    /* If applicable, wait for previous frame reconstruction to finish */
-    if( h->param.b_sliced_threads )
-        if( threadpool_wait_all( h ) < 0 )
-            return -1;
 
     if( h->i_frame == 0 )
         h->i_reordered_pts_delay = h->fenc->i_reordered_pts;
