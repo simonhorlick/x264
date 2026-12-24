@@ -136,6 +136,13 @@ typedef struct x264_frame
     uint16_t *i_intra_cost;
     uint16_t *i_propagate_cost;
     uint16_t *i_inv_qscale_factor;
+
+    /* mv-trellis: the motion that most of the picture has in common, see mvtrellis.c */
+    int     i_pan_dist[2];   /* distance of the ref of each list that it was found for, 0 if there's none */
+    int     pan_mv[2][2];    /* in 1/256 qpel */
+    int8_t  *pan_evidence;     /* for each mb following it, negative if it doesn't */
+    int8_t  *pan_evidence_sum; /* same, including the mbs that inherit its motion */
+
     int     b_scenecut; /* Set to zero if the frame cannot possibly be part of a real scenecut. */
     float   f_weighted_cost_delta[X264_BFRAME_MAX+2];
     uint32_t i_pixel_sum[3];

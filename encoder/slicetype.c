@@ -1915,6 +1915,8 @@ void x264_slicetype_decide( x264_t *h )
             p0 = 0;
 
         slicetype_frame_cost( h, &a, frames, p0, p1, b );
+        if( h->thread[0]->mvtrellis )
+            mvt_lookahead_pan( h, frames, p0, p1, b );
 
         if( (p0 != p1 || bframes) && (h->param.rc.i_vbv_buffer_size || h->thread[0]->mvtrellis) )
         {
@@ -1931,9 +1933,13 @@ void x264_slicetype_decide( x264_t *h )
                 else
                     p1 = bframes + 1;
                 slicetype_frame_cost( h, &a, frames, p0, p1, b );
+                if( h->thread[0]->mvtrellis )
+                    mvt_lookahead_pan( h, frames, p0, p1, b );
                 if( frames[b]->i_type == X264_TYPE_BREF )
                     p0 = b;
             }
+            if( h->thread[0]->mvtrellis )
+                mvt_lookahead_slow_pan( frames, bframes );
         }
     }
 

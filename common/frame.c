@@ -215,6 +215,11 @@ static x264_frame_t *frame_new( x264_t *h, int b_fdec )
                     PREALLOC( frame->lowres_mv_costs[j][i], i_mb_count*sizeof(int) );
                 }
             PREALLOC( frame->i_propagate_cost, i_mb_count * sizeof(uint16_t) );
+            if( h->thread[0]->mvtrellis )
+            {
+                PREALLOC( frame->pan_evidence, i_mb_count * sizeof(int8_t) );
+                PREALLOC( frame->pan_evidence_sum, i_mb_count * sizeof(int8_t) );
+            }
             for( int j = 0; j <= h->param.i_bframe+1; j++ )
                 for( int i = 0; i <= h->param.i_bframe+1; i++ )
                     PREALLOC( frame->lowres_costs[j][i], i_mb_count * sizeof(uint16_t) );

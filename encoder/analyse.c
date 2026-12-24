@@ -2770,7 +2770,7 @@ static void refine_bidir( x264_t *h, x264_mb_analysis_t *a )
     switch( h->mb.i_partition )
     {
         case D_16x16:
-            if( h->mb.i_type == B_BI_BI && !mvt_keep_bi16x16( h, a ) )
+            if( h->mb.i_type == B_BI_BI )
             {
                 i_biweight = h->mb.bipred_weight[a->l0.bi16x16.i_ref][a->l1.bi16x16.i_ref];
                 x264_me_refine_bidir_satd( h, &a->l0.bi16x16, &a->l1.bi16x16, i_biweight );
