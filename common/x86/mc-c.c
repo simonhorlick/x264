@@ -787,6 +787,9 @@ static void mbtree_propagate_list_avx512( x264_t *h, uint16_t *ref_costs, int16_
                                           int16_t *propagate_amount, uint16_t *lowres_costs,
                                           int bipred_weight, int mb_y, int len, int list )
 {
+    /* The asm handles 8 mbs at a time, so the ones past the end of the row have to be without effect. */
+    for( int i = len; i & 7; i++ )
+        propagate_amount[i] = 0;
     x264_mbtree_propagate_list_internal_avx512( len, ref_costs, mvs, propagate_amount, lowres_costs, bipred_weight << 9,
                                                 mb_y << 16, h->mb.i_mb_width, h->mb.i_mb_height, h->mb.i_mb_stride,
                                                 (1 << LOWRES_COST_SHIFT) << list );

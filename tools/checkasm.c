@@ -1824,8 +1824,9 @@ static int check_mc( uint32_t cpu_ref, uint32_t cpu_new )
             int height = 4;
             int width = 128;
             int size = width*height;
+            int len = width-i; /* anything past the end of the row must be ignored */
             h.mb.i_mb_stride = width;
-            h.mb.i_mb_width = width;
+            h.mb.i_mb_width = len;
             h.mb.i_mb_height = height;
 
             uint16_t *ref_costsc = (uint16_t*)buf3 + width;
@@ -1848,8 +1849,8 @@ static int check_mc( uint32_t cpu_ref, uint32_t cpu_new )
                 lowres_costs[j] = list_dist[list][rand()&7] << LOWRES_COST_SHIFT;
             }
 
-            call_c1( mc_c.mbtree_propagate_list, &h, ref_costsc, mvs, propagate_amount, lowres_costs, bipred_weight, mb_y, width, list );
-            call_a1( mc_a.mbtree_propagate_list, &h, ref_costsa, mvs, propagate_amount, lowres_costs, bipred_weight, mb_y, width, list );
+            call_c1( mc_c.mbtree_propagate_list, &h, ref_costsc, mvs, propagate_amount, lowres_costs, bipred_weight, mb_y, len, list );
+            call_a1( mc_a.mbtree_propagate_list, &h, ref_costsa, mvs, propagate_amount, lowres_costs, bipred_weight, mb_y, len, list );
 
             for( int j = -width; j < size+width && ok; j++ )
             {
@@ -1858,8 +1859,8 @@ static int check_mc( uint32_t cpu_ref, uint32_t cpu_new )
                     fprintf( stderr, "mbtree_propagate_list FAILED at %d: %d !~= %d\n", j, ref_costsc[j], ref_costsa[j] );
             }
 
-            call_c2( mc_c.mbtree_propagate_list, &h, ref_costsc, mvs, propagate_amount, lowres_costs, bipred_weight, mb_y, width, list );
-            call_a2( mc_a.mbtree_propagate_list, &h, ref_costsa, mvs, propagate_amount, lowres_costs, bipred_weight, mb_y, width, list );
+            call_c2( mc_c.mbtree_propagate_list, &h, ref_costsc, mvs, propagate_amount, lowres_costs, bipred_weight, mb_y, len, list );
+            call_a2( mc_a.mbtree_propagate_list, &h, ref_costsa, mvs, propagate_amount, lowres_costs, bipred_weight, mb_y, len, list );
         }
     }
 
