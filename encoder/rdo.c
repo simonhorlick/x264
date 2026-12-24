@@ -169,8 +169,8 @@ static ALWAYS_INLINE int mb_skip_flag_bits( x264_t *h, int b_skip )
     return x264_cabac_entropy[h->cabac.state[ctx] ^ b_skip];
 }
 
-/* Extra cost of later mbs due to the motion of the current one in 1/256 bit, see mvtrellis.c. */
-static int mv_trellis_penalty( x264_t *h );
+/* Cost of the motion for the neighbours that inherit it, see coherentme.c. */
+static int coh_neighbour_cost( x264_t *h, int i_lambda2 );
 
 static int rd_cost_mb( x264_t *h, int i_lambda2 )
 {
@@ -206,7 +206,7 @@ static int rd_cost_mb( x264_t *h, int i_lambda2 )
     h->mb.b_transform_8x8 = b_transform_bak;
     h->mb.i_type = type_bak;
 
-    i_bits += ( (uint64_t)mv_trellis_penalty( h ) * i_lambda2 + 32768 ) >> 16;
+    i_ssd += coh_neighbour_cost( h, i_lambda2 );
 
     return X264_MIN( i_ssd + i_bits, COST_MAX );
 }
@@ -241,8 +241,6 @@ static uint64_t rd_cost_subpart( x264_t *h, int i_lambda2, int i4, int i_pixel )
     }
     else
         i_bits = subpartition_size_cavlc( h, i4, i_pixel );
-
-    i_bits += ( (uint64_t)mv_trellis_penalty( h ) * i_lambda2 + 128 ) >> 8;
 
     return (i_ssd<<8) + i_bits;
 }
@@ -289,8 +287,6 @@ uint64_t x264_rd_cost_part( x264_t *h, int i_lambda2, int i4, int i_pixel )
     }
     else
         i_bits = (uint64_t)partition_size_cavlc( h, i8, i_pixel ) * i_lambda2;
-
-    i_bits += ( (uint64_t)mv_trellis_penalty( h ) * i_lambda2 + 128 ) >> 8;
 
     return (i_ssd<<8) + i_bits;
 }

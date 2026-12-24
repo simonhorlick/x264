@@ -35,10 +35,6 @@ void x264_analyse_free_costs( x264_t *h );
 void x264_analyse_weight_frame( x264_t *h, int end );
 #define x264_macroblock_analyse x264_template(macroblock_analyse)
 void x264_macroblock_analyse( x264_t *h );
-#define x264_mvtrellis_new x264_template(mvtrellis_new)
-int  x264_mvtrellis_new( x264_t *h );
-#define x264_mvtrellis_delete x264_template(mvtrellis_delete)
-void x264_mvtrellis_delete( x264_t *h );
 #define x264_slicetype_decide x264_template(slicetype_decide)
 void x264_slicetype_decide( x264_t *h );
 

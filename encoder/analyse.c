@@ -457,18 +457,6 @@ static void mb_analyse_init( x264_t *h, x264_mb_analysis_t *a, int qp )
             h->mb.mv_limit_fpel[1][1] = h->mb.mv_maxy_fpel_row[i];
         }
 
-        if( h->mvtrellis )
-            /* Mark the results of the motion search as invalid. */
-            for( int l = 0; l < 2; l++ )
-            {
-                x264_mb_analysis_list_t *lX = l ? &a->l1 : &a->l0;
-                lX->me16x16.i_ref = lX->bi16x16.i_ref = -1;
-                for( int i = 0; i < 4; i++ )
-                    lX->me8x8[i].i_ref = -1;
-                for( int i = 0; i < 2; i++ )
-                    lX->me16x8[i].i_ref = lX->me8x16[i].i_ref = -1;
-            }
-
         a->l0.me16x16.cost =
         a->l0.i_rd16x16    =
         a->l0.i_cost8x8    =
@@ -1314,7 +1302,7 @@ static void intra_rd_refine( x264_t *h, x264_mb_analysis_t *a )
 #define REF_COST(list, ref) \
     (a->p_cost_ref[list][ref])
 
-#include "mvtrellis.c"
+#include "coherentme.c"
 
 static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
 {
@@ -1362,8 +1350,8 @@ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
             && m.cost-m.cost_mv < 300*a->i_lambda
             &&  abs(m.mv[0]-h->mb.cache.pskip_mv[0])
               + abs(m.mv[1]-h->mb.cache.pskip_mv[1]) <= 1
-            && x264_macroblock_probe_pskip( h )
-            && !mvt_fast_pskip_beaten( h, a ) )
+            && !h->param.analyse.b_coherent_me
+            && x264_macroblock_probe_pskip( h ) )
         {
             h->mb.i_type = P_SKIP;
             analyse_update_cache( h, a );
@@ -1390,14 +1378,8 @@ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
             h->mb.i_partition = D_16x16;
             x264_macroblock_cache_mv_ptr( h, 0, 0, 4, 4, 0, a->l0.me16x16.mv );
             a->l0.i_rd16x16 = rd_cost_mb( h, a->i_lambda2 );
-            if( !(h->mb.i_cbp_luma|h->mb.i_cbp_chroma) )
-            {
-                h->mb.i_type = mvt_pskip_beaten( h, a ) ? P_L0 : P_SKIP;
-                if( h->mb.i_type == P_SKIP )
-                    analyse_update_cache( h, a );
-                else
-                    x264_macroblock_cache_ref( h, 0, 0, 4, 4, 0, a->l0.me16x16.i_ref );
-            }
+            if( !(h->mb.i_cbp_luma|h->mb.i_cbp_chroma) && !h->param.analyse.b_coherent_me )
+                h->mb.i_type = P_SKIP;
         }
     }
 }
@@ -2693,6 +2675,7 @@ static void mb_analyse_p_rd( x264_t *h, x264_mb_analysis_t *a, int i_satd )
 static void mb_analyse_b_rd( x264_t *h, x264_mb_analysis_t *a, int i_satd_inter )
 {
     int thresh = a->b_early_terminate ? i_satd_inter * (17 + (!!h->mb.i_psy_rd))/16 + 1 : COST_MAX;
+    int b_first = a->i_rd16x16direct == COST_MAX; /* it's called again after the analysis of the partitions */
 
     if( a->b_direct_available && a->i_rd16x16direct == COST_MAX )
     {
@@ -2730,6 +2713,9 @@ static void mb_analyse_b_rd( x264_t *h, x264_mb_analysis_t *a, int i_satd_inter 
         analyse_update_cache( h, a );
         a->i_rd16x16bi = rd_cost_mb( h, a->i_lambda2 );
     }
+
+    if( b_first )
+        coh_analyse_inter( h, a );
 
     /* 8x8 */
     if( a->i_cost8x8bi < thresh && a->i_rd8x8bi == COST_MAX )
@@ -3000,8 +2986,6 @@ void x264_macroblock_analyse( x264_t *h )
     if( h->param.analyse.b_mb_info )
         h->fdec->effective_qp[h->mb.i_mb_xy] = h->mb.i_qp; /* Store the real analysis QP. */
     mb_analyse_init( h, &analysis, h->mb.i_qp );
-    if( h->mvtrellis )
-        mvt_analyse_init( h, analysis.i_mbrd );
 
     /*--------------------------- Do the analysis ---------------------------*/
     if( h->sh.i_type == SLICE_TYPE_I )
@@ -3278,7 +3262,7 @@ skip_analysis:
             if( analysis.i_mbrd )
             {
                 mb_analyse_p_rd( h, &analysis, X264_MIN(i_satd_inter, i_satd_intra) );
-                mvt_analyse_inter( h, &analysis, 1 );
+                coh_analyse_inter( h, &analysis );
                 i_type = P_L0;
                 i_partition = D_16x16;
                 i_cost = analysis.l0.i_rd16x16;
@@ -3419,15 +3403,12 @@ skip_analysis:
                 b_skip = 1;
             else if( analysis.i_mbrd )
             {
-                i_bskip_cost = ssd_mb( h );
-                /* 6 = minimum cavlc cost of a non-skipped MB */
-                b_skip = h->mb.b_skip_mc = i_bskip_cost <= ((6 * analysis.i_lambda2 + 128) >> 8);
+                i_bskip_cost = ssd_mb( h ) + coh_neighbour_cost( h, analysis.i_lambda2 );
+                /* 6 = minimum cavlc cost of a non-skipped MB. With the cost for the neighbours we can afford to be less careful. */
+                int i_max_bits = h->param.analyse.b_coherent_me ? 16 : 6;
+                b_skip = h->mb.b_skip_mc = i_bskip_cost <= (((int64_t)i_max_bits * analysis.i_lambda2 + 128) >> 8);
                 int i_bskip_bits = h->param.b_cabac ? mb_skip_flag_bits( h, 1 ) : 0;
-                i_bskip_bits += mv_trellis_penalty( h );
                 i_bskip_cost += ((uint64_t)i_bskip_bits * analysis.i_lambda2 + 32768) >> 16;
-                /* As this includes the effect on later mbs we can afford to be less careful. */
-                if( h->param.analyse.b_mv_trellis )
-                    b_skip = h->mb.b_skip_mc = i_bskip_cost <= (((int64_t)16 * analysis.i_lambda2 + 128) >> 8);
             }
             else if( !h->mb.b_direct_auto_write )
             {
@@ -3484,7 +3465,6 @@ skip_analysis:
             if( analysis.i_mbrd && analysis.b_early_terminate && analysis.i_cost16x16direct <= i_cost * 33/32 )
             {
                 mb_analyse_b_rd( h, &analysis, i_cost );
-                mvt_analyse_inter( h, &analysis, 0 );
                 /* Direct without residual is the same as skip. */
                 if( i_bskip_cost <= analysis.i_rd16x16direct &&
                     i_bskip_cost < analysis.i_rd16x16bi &&
@@ -3655,7 +3635,6 @@ skip_analysis:
             if( analysis.i_mbrd )
             {
                 mb_analyse_b_rd( h, &analysis, i_satd_inter );
-                mvt_analyse_inter( h, &analysis, 1 );
                 i_type = B_SKIP;
                 i_cost = i_bskip_cost;
                 i_partition = D_16x16;

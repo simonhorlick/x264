@@ -821,7 +821,7 @@ static void slicetype_slice_cost( x264_slicetype_slice_t *s )
 
     /* The edge mbs seem to reduce the predictive quality of the
      * whole frame's score, but are needed for a spatial distribution. */
-    int do_edges = h->param.rc.b_mb_tree || h->param.rc.i_vbv_buffer_size || h->thread[0]->mvtrellis ||
+    int do_edges = h->param.rc.b_mb_tree || h->param.rc.i_vbv_buffer_size || h->param.analyse.b_coherent_me ||
                    h->mb.i_mb_width <= 2 || h->mb.i_mb_height <= 2;
 
     int start_y = X264_MIN( h->i_threadslice_end - 1, h->mb.i_mb_height - 2 + do_edges );
@@ -1898,8 +1898,8 @@ void x264_slicetype_decide( x264_t *h )
     }
 
     /* calculate the frame costs ahead of time for x264_rc_analyse_slice while we still have lowres,
-     * and the MVs of all frames for mv-trellis (even if it's off at the moment, as this is ahead of the encoder) */
-    if( h->param.rc.i_rc_method != X264_RC_CQP || h->thread[0]->mvtrellis )
+     * and the MVs of all frames for coherent-me */
+    if( h->param.rc.i_rc_method != X264_RC_CQP || h->param.analyse.b_coherent_me )
     {
         x264_mb_analysis_t a;
         int p0, p1, b;
@@ -1915,15 +1915,15 @@ void x264_slicetype_decide( x264_t *h )
             p0 = 0;
 
         slicetype_frame_cost( h, &a, frames, p0, p1, b );
-        if( h->thread[0]->mvtrellis )
-            mvt_lookahead_pan( h, frames, p0, p1, b );
+        if( h->param.analyse.b_coherent_me )
+            coh_lookahead_pan( h, frames, p0, p1, b );
 
-        if( (p0 != p1 || bframes) && (h->param.rc.i_vbv_buffer_size || h->thread[0]->mvtrellis) )
+        if( (p0 != p1 || bframes) && (h->param.rc.i_vbv_buffer_size || h->param.analyse.b_coherent_me) )
         {
             /* We need the intra costs for row SATDs. */
             slicetype_frame_cost( h, &a, frames, b, b, b );
 
-            /* We need B-frame costs for row SATDs, and their MVs for mv-trellis. */
+            /* We need B-frame costs for row SATDs, and their MVs for coherent-me. */
             p0 = 0;
             for( b = 1; b <= bframes; b++ )
             {
@@ -1933,13 +1933,11 @@ void x264_slicetype_decide( x264_t *h )
                 else
                     p1 = bframes + 1;
                 slicetype_frame_cost( h, &a, frames, p0, p1, b );
-                if( h->thread[0]->mvtrellis )
-                    mvt_lookahead_pan( h, frames, p0, p1, b );
+                if( h->param.analyse.b_coherent_me )
+                    coh_lookahead_pan( h, frames, p0, p1, b );
                 if( frames[b]->i_type == X264_TYPE_BREF )
                     p0 = b;
             }
-            if( h->thread[0]->mvtrellis )
-                mvt_lookahead_slow_pan( frames, bframes );
         }
     }
 
