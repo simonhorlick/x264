@@ -142,6 +142,14 @@ static int coh_pan_bits( x264_t *h, int i_list, int i_ref, int16_t *mv )
     return X264_MIN( i_diff*i_slope, x264_clip3( h->fenc->pan_evidence[h->mb.i_mb_xy], 0, COH_PAN_BITS ) );
 }
 
+/* Does the pan bring new material into this mb, so that at least a part of it isn't in the ref? */
+static int coh_is_new( x264_t *h )
+{
+    int x = 64*h->mb.i_mb_x + h->fenc->pan_mv[0][0];
+    int y = 64*h->mb.i_mb_y + h->fenc->pan_mv[0][1];
+    return h->fenc->i_pan_dist[0] && (x < 0 || y < 0 || x > 64*(h->mb.i_mb_width-1) || y > 64*(h->mb.i_mb_height-1));
+}
+
 /* What the motion of the current mb costs the mb to the right, which inherits that of the top right corner, and the one below,
  * which inherits that of the bottom left one, and what it costs to differ from the pan. */
 static int coh_neighbour_cost( x264_t *h, int i_lambda2 )
@@ -150,6 +158,10 @@ static int coh_neighbour_cost( x264_t *h, int i_lambda2 )
     int b_direct = IS_SKIP( h->mb.i_type ) || IS_DIRECT( h->mb.i_type );
     int i_cost = 0, i_pan_bits = 0;
     if( !h->param.analyse.b_coherent_me || h->sh.i_type == SLICE_TYPE_I )
+        return 0;
+    /* Outside of the ref its edge is repeated. That makes streaks in new material, which all of the next frames would inherit,
+     * so there intra doesn't have to pay for the motion that it doesn't pass on. */
+    if( h->sh.i_type == SLICE_TYPE_P && IS_INTRA( h->mb.i_type ) && coh_is_new( h ) )
         return 0;
     for( int b_below = 0; b_below < 2; b_below++ )
     {
