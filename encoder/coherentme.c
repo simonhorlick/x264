@@ -167,7 +167,7 @@ static int coh_neighbour_cost( x264_t *h, int i_lambda2 )
          * lookahead has estimated at half resolution. That's also the cost if there's no motion to inherit.
          * Don't use the lambda of h->mb.i_qp, or the cost of the same motion would depend on the qp that qpRD tries. */
         int i_intra = h->fenc->i_intra_cost[i_mb_xy] << (BIT_DEPTH-8);
-        int i_bits = 8 + 3*i_intra / (2*x264_lambda_tab[h->mb.i_cost_qp]);
+        int i_bits = 8 + 3*i_intra / (2*h->mb.i_lambda);
         if( !b_bipred || !h->mb.i_psy_rd )
             i_bits = X264_MIN( i_bits, COH_NEIGHBOUR_BITS );
         int i_ssd = ((int64_t)i_bits * i_lambda2 + 128) >> 8;

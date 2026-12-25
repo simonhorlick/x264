@@ -823,8 +823,6 @@ static void help( x264_param_t *defaults, int longhelp )
     H2( "      --no-chroma-me          Ignore chroma in motion estimation\n" );
     H1( "      --coherent-me           Prefer motion that also suits adjacent blocks\n"
         "                              and follows pans (requires subme>=7)\n" );
-    H1( "      --frame-lambda          Adapt the RD tradeoff to how much a frame is\n"
-        "                              referenced by others (requires mbtree)\n" );
     H1( "      --no-8x8dct             Disable adaptive spatial transform size\n" );
     H1( "  -t, --trellis <integer>     Trellis RD quantization. [%d]\n"
         "                                  - 0: disabled\n"
@@ -1094,8 +1092,6 @@ static struct option long_options[] =
     { "no-chroma-me",         no_argument,       NULL, 0 },
     { "coherent-me",          no_argument,       NULL, 0 },
     { "no-coherent-me",       no_argument,       NULL, 0 },
-    { "frame-lambda",         no_argument,       NULL, 0 },
-    { "no-frame-lambda",      no_argument,       NULL, 0 },
     { "8x8dct",               no_argument,       NULL, '8' },
     { "no-8x8dct",            no_argument,       NULL, 0 },
     { "trellis",              required_argument, NULL, 't' },

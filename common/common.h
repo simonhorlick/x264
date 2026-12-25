@@ -653,7 +653,6 @@ struct x264_t
         /* */
         int     i_qp;       /* current qp */
         int     i_chroma_qp;
-        int     i_cost_qp; /* qp of the mv, ref and i4x4 mode cost tables */
         int     i_last_qp;  /* last qp */
         int     i_last_dqp; /* last delta qp */
         int     b_variable_qp; /* whether qp is allowed to vary per macroblock */
@@ -663,6 +662,7 @@ struct x264_t
 
         /* lambda values */
         int     i_trellis_lambda2[2][2]; /* [luma,chroma][inter,intra] */
+        int     i_lambda; /* lambda of the analysis, which stays the same when qpRD tries other qps */
         int     i_psy_rd_lambda;
         int     i_chroma_lambda2_offset;
 

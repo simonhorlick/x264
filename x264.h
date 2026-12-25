@@ -422,7 +422,6 @@ typedef struct x264_param_t
         int          b_chroma_me; /* chroma ME for subpel and mode decision in P-frames */
         int          b_coherent_me; /* prefer motion that also suits the adjacent mbs and follows pans; requires subme>=7 */
         int          b_mixed_references; /* allow each mb partition to have its own reference number */
-        int          b_frame_lambda; /* adapt lambda to how much a frame is referenced by others; requires mbtree */
         int          i_trellis;  /* trellis RD quantization */
         int          b_fast_pskip; /* early SKIP detection on P-frames */
         int          b_dct_decimate; /* transform coefficient thresholding on P-frames */

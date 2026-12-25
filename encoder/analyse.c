@@ -140,49 +140,6 @@ static const uint8_t i_sub_mb_p_cost_table[4] =
 
 static void analyse_update_cache( x264_t *h, x264_mb_analysis_t *a );
 
-/* The errors of a frame that others are predicted from are inherited by those, while the ones of a disposable frame only
- * matter once. mbtree accounts for that by changing the qp, but as lambda is a fixed function of the qp, the frames
- * still don't get the right share of the bits, more so the better they can be predicted from each other.
- * This is an offset to the qp that lambda is derived from, in 1/256. */
-static int lambda_offset( x264_t *h, int i_mb_xy )
-{
-    if( !h->param.analyse.b_frame_lambda )
-        return 0;
-    x264_emms();
-    if( h->sh.i_type == SLICE_TYPE_I )
-        return -x264_clip3( h->fdec->f_propagation * 512, 0, 2*256 );
-    if( h->sh.i_type == SLICE_TYPE_B )
-    {
-        float f_propagation = (h->fref[0][0]->f_propagation + h->fref[1][0]->f_propagation) * 0.5f;
-        return h->fdec->b_kept_as_ref ? x264_clip3( f_propagation * 256, 0, 1*256 )
-                                      : x264_clip3( f_propagation * 512, 0, 3*256 );
-    }
-    /* mbtree reduces the qp of mbs that are referenced a lot by more than what is useful for mode decision. */
-    return (h->fenc->f_qp_offset_aq[i_mb_xy] - h->fenc->f_qp_offset[i_mb_xy]) * 32;
-}
-
-static int lambda_qp( x264_t *h, int qp, int i_mb_xy )
-{
-    return x264_clip3( qp + ((lambda_offset( h, i_mb_xy ) + 128) >> 8), 0, QP_MAX );
-}
-
-static int offset_lambda2( const int *lambda2_tab, int qp, int i_offset )
-{
-    if( !i_offset )
-        return lambda2_tab[qp];
-    i_offset = x264_clip3( qp*256 + i_offset, 0, QP_MAX*256 );
-    float f_lambda2 = lambda2_tab[i_offset>>8] * powf( 2.0f, (i_offset&255) / 768.0f );
-    if( f_lambda2 >= (1<<27) - 256 )
-        return (1<<27) - 1; /* same limit as in the tables */
-    return f_lambda2 + .5f;
-}
-
-/* The cost tables only exist for the qps that can be used for coding. */
-static int cost_table_qp( x264_t *h, int qp )
-{
-    return x264_clip3( qp, SPEC_QP( h->param.rc.i_qp_min ), SPEC_QP( h->param.rc.i_qp_max ) );
-}
-
 static int init_costs( x264_t *h, float *logs, int qp )
 {
     if( h->cost_mv[qp] )
@@ -290,32 +247,26 @@ void x264_analyse_weight_frame( x264_t *h, int end )
 /* initialize an array of lambda*nbits for all possible mvs */
 static void mb_analyse_load_costs( x264_t *h, x264_mb_analysis_t *a )
 {
-    a->p_cost_mv = h->cost_mv[h->mb.i_cost_qp];
-    a->p_cost_ref[0] = h->cost_table->ref[h->mb.i_cost_qp][x264_clip3(h->sh.i_num_ref_idx_l0_active-1,0,2)];
-    a->p_cost_ref[1] = h->cost_table->ref[h->mb.i_cost_qp][x264_clip3(h->sh.i_num_ref_idx_l1_active-1,0,2)];
+    a->p_cost_mv = h->cost_mv[a->i_qp];
+    a->p_cost_ref[0] = h->cost_table->ref[a->i_qp][x264_clip3(h->sh.i_num_ref_idx_l0_active-1,0,2)];
+    a->p_cost_ref[1] = h->cost_table->ref[a->i_qp][x264_clip3(h->sh.i_num_ref_idx_l1_active-1,0,2)];
 }
 
 static void mb_analyse_init_qp( x264_t *h, x264_mb_analysis_t *a, int qp )
 {
     int effective_chroma_qp = h->chroma_qp_table[SPEC_QP(qp)] + X264_MAX( qp - QP_MAX_SPEC, 0 );
-    int i_lambda_qp = lambda_qp( h, qp, h->mb.i_mb_xy );
-    int i_lambda_offset = lambda_offset( h, h->mb.i_mb_xy );
-    h->mb.i_cost_qp = cost_table_qp( h, i_lambda_qp );
-    a->i_lambda = x264_lambda_tab[i_lambda_qp];
-    a->i_lambda2 = offset_lambda2( x264_lambda2_tab, qp, i_lambda_offset );
+    a->i_lambda = x264_lambda_tab[qp];
+    a->i_lambda2 = x264_lambda2_tab[qp];
 
     h->mb.b_trellis = h->param.analyse.i_trellis > 1 && a->i_mbrd;
     if( h->param.analyse.i_trellis )
     {
-        /* A larger lambda works better for the coefficients than for the mode decision of referenced frames. */
-        if( h->fdec->b_kept_as_ref )
-            i_lambda_offset += x264_clip3( h->fdec->f_propagation * 256, 0, 1*256 );
-        for( int i = 0; i < 2; i++ )
-        {
-            h->mb.i_trellis_lambda2[0][i] = offset_lambda2( x264_trellis_lambda2_tab[i], qp, i_lambda_offset );
-            h->mb.i_trellis_lambda2[1][i] = offset_lambda2( x264_trellis_lambda2_tab[i], effective_chroma_qp, i_lambda_offset );
-        }
+        h->mb.i_trellis_lambda2[0][0] = x264_trellis_lambda2_tab[0][qp];
+        h->mb.i_trellis_lambda2[0][1] = x264_trellis_lambda2_tab[1][qp];
+        h->mb.i_trellis_lambda2[1][0] = x264_trellis_lambda2_tab[0][effective_chroma_qp];
+        h->mb.i_trellis_lambda2[1][1] = x264_trellis_lambda2_tab[1][effective_chroma_qp];
     }
+    h->mb.i_lambda = a->i_lambda;
     h->mb.i_psy_rd_lambda = a->i_lambda;
     /* Adjusting chroma lambda based on QP offset hurts PSNR but improves visual quality. */
     int chroma_offset_idx = X264_MIN( qp-effective_chroma_qp+12, MAX_CHROMA_LAMBDA_OFFSET );
@@ -791,7 +742,7 @@ static void mb_analyse_intra( x264_t *h, x264_mb_analysis_t *a, int i_satd_inter
             return;
     }
 
-    uint16_t *cost_i4x4_mode = h->cost_table->i4x4_mode[h->mb.i_cost_qp] + 8;
+    uint16_t *cost_i4x4_mode = h->cost_table->i4x4_mode[a->i_qp] + 8;
     /* 8x8 prediction selection */
     if( flags & X264_ANALYSE_I8x8 )
     {

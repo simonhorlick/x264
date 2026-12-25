@@ -1249,11 +1249,6 @@ static int validate_parameters( x264_t *h, int b_open )
         h->param.rc.i_aq_mode = 1;
         h->param.rc.f_aq_strength = 0;
     }
-    if( h->param.analyse.b_frame_lambda && !h->param.rc.b_mb_tree )
-    {
-        x264_log( h, X264_LOG_WARNING, "frame-lambda requires mbtree\n" );
-        h->param.analyse.b_frame_lambda = 0;
-    }
     h->param.analyse.i_noise_reduction = x264_clip3( h->param.analyse.i_noise_reduction, 0, 1<<16 );
     if( h->param.analyse.i_subpel_refine >= 10 && (h->param.analyse.i_trellis != 2 || !h->param.rc.i_aq_mode) )
         h->param.analyse.i_subpel_refine = 9;
@@ -1412,7 +1407,6 @@ static int validate_parameters( x264_t *h, int b_open )
     BOOLIFY( analyse.b_chroma_me );
     BOOLIFY( analyse.b_coherent_me );
     BOOLIFY( analyse.b_mixed_references );
-    BOOLIFY( analyse.b_frame_lambda );
     BOOLIFY( analyse.b_fast_pskip );
     BOOLIFY( analyse.b_dct_decimate );
     BOOLIFY( analyse.b_psy );
@@ -1912,7 +1906,6 @@ static int encoder_try_reconfig( x264_t *h, x264_param_t *param, int *rc_reconfi
     COPY( analyse.b_dct_decimate );
     COPY( analyse.b_fast_pskip );
     COPY( analyse.b_mixed_references );
-    COPY( analyse.b_frame_lambda );
     COPY( analyse.f_psy_rd );
     COPY( analyse.f_psy_trellis );
     COPY( crop_rect );
@@ -3879,14 +3872,6 @@ int     x264_encoder_encode( x264_t *h,
     /* Init the rate control */
     /* FIXME: Include slice header bit cost. */
     x264_ratecontrol_start( h, h->fenc->i_qpplus1, overhead*8 );
-
-    h->fdec->f_propagation = 0;
-    if( h->param.analyse.b_frame_lambda )
-    {
-        for( int i = 0; i < h->mb.i_mb_count; i++ )
-            h->fdec->f_propagation += h->fenc->f_qp_offset_aq[i] - h->fenc->f_qp_offset[i];
-        h->fdec->f_propagation /= h->mb.i_mb_count;
-    }
     i_global_qp = x264_ratecontrol_qp( h );
 
     pic_out->i_qpplus1 =
