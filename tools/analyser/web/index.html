@@ -54,8 +54,8 @@
   <section class="panel viewer" aria-label="Picture">
     <div class="row">
       <span class="nav"><button type="button" id="prev" aria-label="Previous frame">◀</button><label>Frame <input type="number" id="frame-no" min="0" value="0"></label><span id="frame-of"></span><button type="button" id="next" aria-label="Next frame">▶</button></span>
-      <span class="seg" role="group" aria-label="Stream shown" id="views">
-        <button type="button" id="view-0">A</button><button type="button" id="view-1">B</button><button type="button" id="view-2" title="B, with values as the change from A">B − A</button>
+      <span class="seg" role="group" aria-label="What is shown" id="views">
+        <button type="button" id="view-0">A</button><button type="button" id="view-1">B</button><button type="button" id="view-2" title="The picture that was encoded">Source</button>
       </span>
       <label class="inline">Picture <select id="base"></select></label>
       <label class="inline">Colour by <select id="layer"></select></label>
@@ -71,7 +71,7 @@
     <div class="stage" id="stage"><canvas id="cv" role="img" aria-label="Decoded frame with block overlays"></canvas></div>
     <div class="foot"><span class="scale" id="scale"></span><span class="spacer"></span><span id="note" role="status"></span></div>
     <details class="keys"><summary>Keyboard</summary>
-      <p><kbd>←</kbd> <kbd>→</kbd> frame · <kbd>Home</kbd> <kbd>End</kbd> first, last · <kbd>Shift</kbd> with arrows moves the pinned block · <kbd>Esc</kbd> unpins · <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd> zoom, fit · with two streams: <kbd>N</kbd> <kbd>Shift N</kbd> next, previous difference · <kbd>X</kbd> flips between A and B · <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> A, B, B − A</p>
+      <p><kbd>←</kbd> <kbd>→</kbd> frame · <kbd>Home</kbd> <kbd>End</kbd> first, last · <kbd>Shift</kbd> with arrows moves the pinned block · <kbd>Esc</kbd> unpins · <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd> zoom, fit · with two streams: <kbd>N</kbd> <kbd>Shift N</kbd> next, previous difference · <kbd>X</kbd> flips between A and B · <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> A, B, source</p>
     </details>
   </section>
   <aside class="panel side">

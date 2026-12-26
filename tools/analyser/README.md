@@ -31,7 +31,8 @@ Everything is decoded in the browser and nothing is uploaded.
   was predicted from, its residual, and the cost of the modes x264 tried. Click
   to pin it.
 - With two streams, blocks that agree are dimmed, `N` goes to the next block
-  that differs, `X` flips between the two, and B - A colours by the change.
+  that differs, and `X` flips between the two.
+- With a source, a button next to those of the streams shows it, to compare by eye.
 
 Blocks are compared by what was decided, not how it was coded: a reference is
 the frame it shows and not its index, so CABAC and CAVLC streams can be compared.

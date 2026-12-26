@@ -45,8 +45,10 @@ const state = {
   /** Display position asked for, and the one on show. */
   frame: 0,
   shown: -1,
-  /** 0 and 1 show a stream, 2 the change from A to B. */
+  /** The stream on show. */
   view: 0,
+  /** Whether the source is on show in its place. */
+  original: false,
   pin: -1,
   hover: -1,
   /** Block the inspector stays on when nothing is hovered or pinned. */
@@ -68,7 +70,7 @@ const cam: View = { w: 0, h: 0, dpr: 1, zoom: 1, x: 0, y: 0 };
 const comparing = () => state.sides.length > 1;
 const frames = () => Math.max(0, ...state.sides.map((s) => s.index.pics.length));
 /** The stream whose picture and vectors are on show. */
-const front = () => state.sides[state.view === 2 ? 1 : state.view] ?? state.sides[0];
+const front = () => state.sides[state.view] ?? state.sides[0];
 const target = () => state.hover >= 0 ? state.hover : state.pin >= 0 ? state.pin : state.last;
 const messageOf = (e: unknown) => e instanceof Error ? e.message : String(e);
 
@@ -255,7 +257,7 @@ function arrange() {
   state.kinds = null;
   if (!comparing()) state.view = 0;
   state.frame = Math.min(state.frame, Math.max(0, frames() - 1));
-  if (!state.sides.length) state.source = null, state.pin = state.last = -1;
+  if (!state.sides.length) state.source = null, state.original = false, state.pin = state.last = -1;
   for (const s of state.sides) {
     s.sigs.fill(null);
     s.client.call("scan", comparing()).catch(complain);
@@ -364,7 +366,7 @@ function picture(s: Side, p: PixelView) {
 }
 
 /** Whether something on show is about the source, which may have to come over a network. */
-const needsSource = () => !!state.source && (["source", "error"].includes(select("base").value) || select("layer").value === MSE.key || (state.tab === "block" && target() >= 0));
+const needsSource = () => !!state.source && (state.original || ["source", "error"].includes(select("base").value) || select("layer").value === MSE.key || (state.tab === "block" && target() >= 0));
 
 /** Samples of the source frame last needed, as all streams compare with the same. */
 let held: { url: string; frame: number; bytes: Promise<Uint8Array>; stop: AbortController } | null = null;
@@ -581,8 +583,8 @@ const BASES: Base[] = [
   { key: "none", label: "None", when: always, into: () => false },
 ];
 
-function base(s: Side): HTMLCanvasElement | null {
-  const b = BASES.find((x) => x.key === select("base").value && x.when()) ?? BASES[0], old = s.bases.get(b.key);
+function base(s: Side, key = select("base").value): HTMLCanvasElement | null {
+  const b = BASES.find((x) => x.key === key && x.when()) ?? BASES[0], old = s.bases.get(b.key);
   if (old) return old;
   const w = s.index.mbW * 16, h = s.index.mbH * 16, cv = document.createElement("canvas"), g = cv.getContext("2d")!;
   cv.width = w, cv.height = h;
@@ -635,13 +637,8 @@ function heat() {
   const pics = state.sides.flatMap((s) => [s.view, s.pixels]), tag = `${key} ${state.view}`;
   if (heatCache?.tag !== tag || heatCache.pics.length !== pics.length || heatCache.pics.some((p, i) => p !== pics[i])) {
     let h: { layer: Layer; values: Float32Array } | null = null;
-    if (state.view === 2 && key !== "ab") {
-      const [a, b] = state.sides.map((s) => valuesOf(s, key));
-      if (a && b) h = { layer: { ...layer, signed: true, label: `${layer.label}, B minus A` }, values: b.map((v, i) => v - a[i]) };
-    } else {
-      const v = valuesOf(front(), key);
-      if (v) h = { layer, values: v };
-    }
+    const v = valuesOf(front(), key);
+    if (v) h = { layer, values: v };
     heatCache = { tag, pics, heat: h };
   }
   return heatCache.heat && { ...heatCache.heat, scale: scaleOf(heatCache.heat.values, heatCache.heat.layer) };
@@ -658,6 +655,15 @@ function renderPicture() {
     $("scale").innerHTML = s ? "This stream has no such frame." : "";
     return;
   }
+  if (state.original) {
+    // As it is: what is drawn on top belongs to the streams.
+    draw(g, {
+      view: cam, base: base(s, "source"), mbW: s.index.mbW, mbH: s.index.mbH, crop: s.index.crop, pic: s.view.pic, heat: null, tint: false,
+      partitions: false, types: false, vectors: false, kinds: null, pin: state.pin, hover: state.hover,
+    });
+    $("scale").innerHTML = s.pixels?.source ? "" : state.shown < state.source!.index.count ? "Fetching the source…" : "The source has no such frame.";
+    return;
+  }
   const h = heat(), key = select("layer").value;
   draw(g, {
     view: cam, base: base(s), mbW: s.index.mbW, mbH: s.index.mbH, crop: s.index.crop, pic: s.view.pic, heat: h, tint: key === "tint",
@@ -672,8 +678,7 @@ function renderPicture() {
     parts.push(`<span title="${esc(h.layer.about)}">${esc(h.layer.label)}</span><span class="hl">${end(lo, h.layer.signed ? "≤" : "")}<i style="background:${gradient(h.layer.signed ? DIVERGING : SEQUENTIAL)}"></i>${end(hi, "≥")}${unit}</span>`);
     if (!Number.isNaN(v)) parts.push(`<span>This block <b>${h.layer.signed ? signed(v, d) : num(v, d)}</b></span>`);
   } else if (key) {
-    const bare = (state.view === 2 ? state.sides : [s]).filter((x) => !x.trace).map((x) => x.tag);
-    parts.push(`<span>${bare.length && TRACE_LAYERS.some((l) => l.key === key) ? `No trace is open for ${bare.join(" or ")}.` : "No values for this frame."}</span>`);
+    parts.push(`<span>${!s.trace && TRACE_LAYERS.some((l) => l.key === key) ? `No trace is open for ${s.tag || "this stream"}.` : "No values for this frame."}</span>`);
   }
   if (state.kinds && checked("ov-diff")) {
     const n = state.kinds.length, same = state.kinds.reduce((a, k) => a + +!k, 0), mb = target();
@@ -965,11 +970,16 @@ function renderControls() {
   const at = library?.at?.clip, cut = $("tl-cut");
   cut.hidden = !at || !isCut(at);
   if (at && isCut(at)) cut.innerHTML = `The first ${at.frames} of the clip's ${at.total} frames; only these were encoded.${library!.results.configs[0].dir === undefined ? " <code>deno task clips --frames 0</code> encodes them all." : ""}`;
-  $("views").hidden = $("ov-diff-l").hidden = !comparing();
+  $("views").hidden = !comparing() && !state.source;
+  $("view-0").textContent = comparing() ? "A" : "Stream";
+  $("view-1").hidden = $("ov-diff-l").hidden = !comparing();
+  $("view-2").hidden = !state.source;
+  for (const id of ["ov-part", "ov-type", "ov-mv", "ov-diff", "base", "layer"]) ($(id) as HTMLInputElement | HTMLSelectElement).disabled = state.original;
   const chip = (tag: string, text: string) => `<span class="chip">${tag ? `<b>${tag}</b>` : ""}<span>${text}</span><button type="button" data-remove="${tag || "A"}" aria-label="Close ${esc(text)}">×</button></span>`;
   $("files").innerHTML = state.sides.map((s) => chip(s.tag, esc(s.name) + (s.traceName ? ` <small>+ ${esc(s.traceName)}</small>` : ""))).join("") +
     (state.source ? `<span class="chip"><span>source: ${esc(state.source.name)}</span></span>` : "");
-  [0, 1, 2].forEach((v) => press(`view-${v}`, state.view === v));
+  [0, 1].forEach((v) => press(`view-${v}`, !state.original && state.view === v));
+  press("view-2", state.original);
   press("scale-bits", !state.share), press("scale-share", state.share);
   press("order-shown", !state.coded), press("order-coded", state.coded);
   options("track", new Map([["", TRACKS.filter((t) => t.when())]]), "None");
@@ -980,9 +990,11 @@ function renderControls() {
   renderNav();
 }
 
+/** Show A, B or, as the third, the source. The panel stays with the stream shown last. */
 function setView(v: number) {
-  if (v && !comparing()) return;
-  state.view = v;
+  if (v === 1 && !comparing() || v === 2 && !state.source) return;
+  state.original = v === 2;
+  if (v < 2) state.view = v;
   renderControls();
   redraw("picture", "panel");
 }
