@@ -464,6 +464,7 @@ if (!only || "directories, pairing".includes(only)) {
   is("labels", readName("skip-fix_haibane_pan-crf22.5-medium.264", names), { clip: "haibane_pan", before: "skip-fix", after: "medium" });
   is("part of a word", readName("myhaibane_pan2.264", names), null);
   is("rate of the name", readRate("a-crf23-slow.264", { rc: "crf", crf: "22.7" }), { mode: "crf", value: 23 });
+  is("rate before the extension", ["a-crf23.264", "a_crf22.5.264", "a-qp30.h264"].map((f) => readRate(f, undefined)?.value), [23, 22.5, 30]);
   is("rate of the stream", readRate("a.264", { rc: "cqp", qp: "30" }), { mode: "qp", value: 30 });
   is("no rate", readRate("a.264", undefined), null);
   const pair = (a: string[], b: string[]) => {
@@ -521,6 +522,7 @@ if (!only || "directories, measuring".includes(only)) {
     const { first, r, d } = await settle(), c = r.clips[0];
     if (first.pending !== 3) bad.push(`${first.pending} pairs to measure at first`);
     if (r.clips.length !== 1 || c.name !== name || c.points.length !== 3) bad.push(`found ${r.clips.map((c) => `${c.name} at ${c.points.length} rates`).join(", ") || "no clip"}`);
+    if (r.rates.join() !== "24,30,36") bad.push(`found the rates ${r.rates.join()}`);
     if (r.skipped.length !== 1 || !r.skipped[0].reason.includes("no counterpart")) bad.push(`left out ${JSON.stringify(r.skipped)}`);
     for (const p of c.points) for (const e of [p.a, p.b!]) {
       const [psnr, ssim] = said.get(e.stream) ?? [NaN, NaN];

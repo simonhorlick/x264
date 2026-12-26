@@ -16,6 +16,8 @@ export interface Rate {
   value: number;
 }
 
+const EXTENSION = /\.(264|h264|avc)$/i;
+
 /** What the name of an encode says besides its rate: the clip, and the words before and after that. */
 export interface Name {
   clip: string;
@@ -23,7 +25,7 @@ export interface Name {
   after: string;
 }
 export function readName(file: string, clips: Iterable<string>): Name | null {
-  const name = file.replace(/\.\w+$/, "");
+  const name = file.replace(EXTENSION, "");
   let best: Name | null = null;
   for (const clip of clips) {
     // The longest that fits: foreman_cif_15fps is not foreman_cif.
@@ -45,7 +47,8 @@ const words = (s: string) => s.replace(RATE, "").split(/[^a-z0-9.]+/i).filter((w
  * because CRFs are often tuned to match the size of another encode, which keeps the name of the one it is for.
  */
 export function readRate(file: string, options: Record<string, string> | undefined): Rate | null {
-  const m = RATE.exec(file);
+  // Without the extension, which would pass for decimals.
+  const m = RATE.exec(file.replace(EXTENSION, ""));
   if (m) return { mode: m[1].toLowerCase() as Mode, value: Number(m[2]) };
   const mode = ({ crf: "crf", cqp: "qp", abr: "bitrate", cbr: "bitrate", "2pass": "bitrate" } as Record<string, Mode>)[options?.rc ?? ""];
   return mode && options![mode] ? { mode, value: Number(options![mode]) } : null;
@@ -196,7 +199,7 @@ export class Directories {
       for (const file of files) {
         const leave = (reason: string) => skipped.push({ name: `${basename(this.dirs[side])}/${file}`, reason });
         if (/\.(mkv|mp4)$/i.test(file)) leave("is a container; get the stream out with ffmpeg -c copy -bsf:v h264_mp4toannexb");
-        if (!/\.(264|h264|avc)$/i.test(file)) continue;
+        if (!EXTENSION.test(file)) continue;
         const path = join(this.dirs[side], file), st = await Deno.stat(path), id = `${st.size} ${st.mtime?.getTime()}`;
         const name = readName(file, sources.keys()), rate = readRate(file, this.settings(path, id));
         if (!name) leave(`is not named after a clip in ${this.options.sources.join(" or ")}`);
