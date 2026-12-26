@@ -30,8 +30,9 @@ Everything is decoded in the browser and nothing is uploaded.
 - Point at a block for each of its syntax elements with its cost, the blocks it
   was predicted from, its residual, and the cost of the modes x264 tried. Click
   to pin it.
-- With two streams, blocks that agree are dimmed, `N` goes to the next block
-  that differs, and `X` flips between the two.
+- Partitions, block types and vectors can be drawn on top.
+- With two streams, "Differences" dims the blocks that agree, `N` goes to the
+  next block that differs, and `X` flips between the two.
 - With a source, a button next to those of the streams shows it, to compare by eye.
 
 Blocks are compared by what was decided, not how it was coded: a reference is
