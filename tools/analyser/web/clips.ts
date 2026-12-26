@@ -1,6 +1,6 @@
 // The level above the streams: all clips of a comparison, summed up and one by one, as HTML.
 import {
-  anchorOf, Clip, clipBdRate, clipTimeChange, differing, Encode, groupChange, groupShare, isCut, kbps, mean, Point, rateLabel, Results, sizeChange, sizeClass, spread, ssimDb,
+  anchorOf, Clip, clipBdRate, clipGain, clipTimeChange, differing, Encode, gainAt, groupChange, groupShare, isCut, isMatched, kbps, mean, Point, rateLabel, Results, sizeChange, sizeClass, spread, ssimDb,
 } from "../src/clips.ts";
 import { diffOptions } from "../src/diff.ts";
 import { GROUPS } from "../src/summary.ts";
@@ -48,6 +48,7 @@ const ONE: Column[] = [
 const TWO: Column[] = [
   { key: "bd", head: "BD-rate, PSNR", about: "Bits B needs for the same luma PSNR, over all rates", value: (c) => clipBdRate(c, "psnr"), show: percent(2), each: false, bar: true },
   { key: "bds", head: "BD-rate, SSIM", about: "Bits B needs for the same luma SSIM, over all rates", value: (c) => clipBdRate(c, "ssim"), show: percent(2), each: false },
+  { key: "gain", head: "PSNR gain, dB", about: "How much higher B's luma PSNR is at the same bitrate, around this rate setting", value: (c, p) => gainAt(c, p, "psnr"), show: db, each: true },
   { ...ONE[0], head: "A, kb/s" },
   { key: "size", head: "Size", about: "Change in size at this rate setting", value: (_, p) => sizeChange(p), show: percent(2), each: true },
   { key: "dpsnr", head: "PSNR, dB", about: "Change in luma PSNR at this rate setting", value: (_, p) => p.b ? p.b.psnr[0] - p.a.psnr[0] : NaN, show: db, each: true },
@@ -56,7 +57,8 @@ const TWO: Column[] = [
   { key: "time", head: "Time", about: "Change in encoding time over all rates, tracing included. Clips are encoded side by side, so take it as rough.", value: clipTimeChange, show: percent(0), each: false },
 ];
 const two = (r: Results) => r.configs.length > 1;
-const columnsOf = (r: Results) => two(r) ? TWO : ONE;
+const timed = (r: Results) => r.clips.some((c) => c.points.some((p) => p.a.seconds));
+const columnsOf = (r: Results) => two(r) ? TWO.filter((c) => c.key !== "time" || timed(r)) : ONE;
 
 export const firstView = (r: Results): ClipsView => ({
   // The middle of the range says the most about ordinary use.
@@ -75,17 +77,20 @@ const tile = (label: string, value: string, sub: string, about = "") =>
   `<div class="tile"${about ? ` title="${esc(about)}"` : ""}><h3>${label}</h3><strong>${value}</strong><p>${sub}</p></div>`;
 const plural = (n: number, s: string) => `${n} ${s}${n === 1 ? "" : "s"}`;
 
+/** Why there is no figure over all rates. */
+const FEW = "Needs encodes of a clip at two rates or more.";
+
 /** Settings that spend bits on looks, which PSNR and SSIM do not see or even count against. */
 const PSY = ["psy", "psy_rd", "aq"];
 
 function configs(r: Results): string {
   const changed = two(r) ? diffOptions(r.configs[0].settings, r.configs[1].settings).filter((d) => !["crf", "qp", "bitrate", "rc"].includes(d.name)) : [];
   const line = (i: number) => {
-    const c = r.configs[i], file = c.x264.split("/").pop()!;
-    return `<div>${two(r) ? `<dt><b>${"AB"[i]}</b></dt>` : ""}<dd><code title="${esc(c.x264)}">${esc(`${file} ${c.options}`.trim())}</code> <small>${esc(c.version)}</small></dd></div>`;
+    const c = r.configs[i], what = c.dir ?? `${c.x264.split("/").pop()!} ${c.options}`.trim();
+    return `<div>${two(r) ? `<dt><b>${"AB"[i]}</b></dt>` : ""}<dd><code title="${esc(c.dir ?? c.x264)}">${esc(what)}</code> <small>${esc(c.version)}</small></dd></div>`;
   };
   const list = changed.length ? `<p class="note">They differ in ${changed.map((d) => `<code>${esc(d.name)}</code> ${esc(d.a ?? "unset")} → ${esc(d.b ?? "unset")}`).join(", ")}.</p>`
-    : two(r) ? `<p class="note">Both report the same settings${r.configs[0].x264 === r.configs[1].x264 ? "" : ", so any difference is in the encoder"}.</p>` : "";
+    : two(r) ? `<p class="note">Both report the same settings${r.configs[0].dir === undefined && r.configs[0].x264 === r.configs[1].x264 ? "" : ", so any difference is in the encoder"}.</p>` : "";
   const psy = changed.some((d) => PSY.includes(d.name)) ? "Psychovisual settings differ. They trade PSNR and SSIM for looks, so the BD-rates here do not settle which is better."
     : two(r) && r.configs.some((c) => c.settings.psy === "1") ? "Psychovisual optimisation is on. It keeps detail that PSNR and SSIM do not reward, so a change that affects it can look better or worse here than it is. Compare with <code>--tune psnr</code> or <code>--tune ssim</code> on both sides as well."
     : "";
@@ -101,7 +106,8 @@ interface Row {
   p: Point;
 }
 
-function tiles(r: Results, rows: Row[], at: string): string {
+/** `clips` are all there are, `rows` those that have the chosen rate. */
+function tiles(r: Results, clips: Clip[], rows: Row[], at: string): string {
   const over = (f: (x: Row) => number) => spread(rows.map(f)), tilesOf = (l: string[]) => `<div class="tiles">${l.join("")}</div>`;
   if (!two(r)) {
     const col = (k: string) => ONE.find((c) => c.key === k)!, m = (k: string) => over(({ c, p }) => col(k).value(c, p));
@@ -111,21 +117,42 @@ function tiles(r: Results, rows: Row[], at: string): string {
     };
     return tilesOf([plain("density", `Bits per pixel, ${at}`), plain("psnr", `Luma PSNR, ${at}`, " dB"), plain("ssim", `Luma SSIM, ${at}`, " dB"), plain("skip", `Skipped blocks, ${at}`), plain("speed", "Frames per second")]);
   }
+  const gain = spread(clips.map((c) => clipGain(c, "psnr")));
   const p2 = percent(2), better = (by: "psnr" | "ssim") => {
-    const s = over(({ c }) => clipBdRate(c, by));
-    if (!s.n) return ["–", r.rates.length < 2 ? "Needs two rates or more." : "No clip has a usable curve."];
+    const s = spread(clips.map((c) => clipBdRate(c, by)));
+    if (!s.n) return ["–", FEW];
     return [p2(s.mean), `median ${p2(s.median)}, ${p2(s.min)} to ${p2(s.max)}<br>B needs fewer bits in ${s.below} of ${plural(s.n, "clip")}`];
   };
   const size = over(({ p }) => sizeChange(p)), q = (k: string) => over(({ c, p }) => TWO.find((x) => x.key === k)!.value(c, p)).mean;
-  const d = over(({ p }) => differing(p)), t = over(({ c }) => clipTimeChange(c));
+  const d = over(({ p }) => differing(p)), t = spread(clips.map(clipTimeChange));
   const [bd, bdSub] = better("psnr"), [bds, bdsSub] = better("ssim");
   return tilesOf([
+    tile("Luma PSNR at the same bitrate", gain.n ? `${signed(gain.mean, 2)} dB` : "–", gain.n ? `median ${signed(gain.median, 2)}, ${signed(gain.min, 2)} to ${signed(gain.max, 2)}<br>B is better in ${gain.above} of ${plural(gain.n, "clip")}` : FEW, "Change in luma PSNR from A to B, averaged over the range of bitrates both reach. Positive is better."),
     tile("BD-rate, luma PSNR", bd, bdSub, "Change in bits from A to B at the same quality, averaged over the range of qualities both reach. Negative is better."),
     tile("BD-rate, luma SSIM", bds, bdsSub, "The same with SSIM in dB as the quality"),
     tile(`Size at ${at}`, p2(size.mean), `PSNR ${db(q("dpsnr"))} dB, SSIM ${db(q("dssim"))} dB<br>smaller in ${size.below} of ${size.n}`, "The same rate setting need not give the same quality, so read size and quality together."),
     tile(`Blocks that differ at ${at}`, share(1)(d.mean), `${share(1)(d.min)} to ${share(1)(d.max)}`, "Blocks decided differently. Vectors merely inherited from changed neighbours are left out."),
-    tile("Encoding time", percent(1)(t.mean), `${percent(0)(t.min)} to ${percent(0)(t.max)}<br>rough, as clips run side by side`, "Over all rates, tracing included"),
+    ...timed(r) ? [tile("Encoding time", percent(1)(t.mean), `${percent(0)(t.min)} to ${percent(0)(t.max)}<br>rough, as clips run side by side`, "Over all rates, tracing included")] : [],
   ]);
+}
+
+/** What B gains at the same bitrate, for every clip at every rate. */
+function gains(r: Results, clips: Clip[], v: ClipsView): string {
+  const lines = clips.map((c) => ({ c, mean: clipGain(c, "psnr"), at: r.rates.map((x) => c.points.filter((p) => p.rate === x).map((p) => gainAt(c, p, "psnr"))[0] ?? NaN) }))
+    .filter((l) => l.at.some((x) => !Number.isNaN(x))).sort((a, b) => b.mean - a.mean || (a.c.name < b.c.name ? -1 : 1));
+  if (!lines.length) return "";
+  const all = { mean: mean(lines.map((l) => l.mean)), at: r.rates.map((_, i) => mean(lines.map((l) => l.at[i]))) };
+  const cell = (x: number, about = "") => `<td class="n${x <= -0.005 ? " bad" : ""}">${about && !Number.isNaN(x) ? about : ""}${signed(x, 2)}</td>`;
+  const cells = (l: { mean: number; at: number[] }, about = "") => [...l.at, l.mean].map((x) => cell(x, about)).join("");
+  const total = `Mean of ${plural(lines.length, "clip")}`, wide = Math.max(total.length, ...lines.map((l) => l.c.name.length));
+  // Columns as wide as the longest heading, and plain minus signs, for wherever it is pasted.
+  const heads = r.rates.map((x) => rateLabel(r, x).toLowerCase()), text = (name: string, l: string[]) => name.padEnd(wide) + l.map((x, i) => x.padStart(Math.max(heads[i].length, 5) + 3)).join("");
+  const plain = [text("", heads), ...[...lines.map((l) => ({ name: l.c.name, at: l.at })), { name: total, at: all.at }].map((l) => text(l.name, l.at.map((x) => signed(x, 2).replace("−", "-").replace("–", "-"))))];
+  return `<section class="panel box"><h2>Luma PSNR at the same bitrate, dB</h2><p class="note">How much better B is at the bitrate A has at each rate setting, read off the curve through B's encodes. Where that is beyond them, A's curve at B's bitrate is used instead.${lines.some((l) => isMatched(l.c)) ? " ≈ marks clips with a single pair of encodes of about the same size: it is the plain difference between the two." : ""}</p>` +
+    `<div class="tscroll tall"><table class="t"><thead><tr><th>Clip</th>${r.rates.map((x) => `<th class="n">${rateLabel(r, x)}</th>`).join("")}<th class="n" title="Over the range of bitrates both reach">Average</th></tr></thead><tbody>` +
+    lines.map((l) => `<tr><td class="name"><a href="#${anchorOf(l.c, l.c.points.some((p) => p.rate === v.rate) ? v.rate : l.c.points[0].rate)}">${esc(l.c.name)}</a> <small>${l.c.width}×${l.c.height}</small></td>${cells(l, isMatched(l.c) ? "≈ " : "")}</tr>`).join("") +
+    `<tr class="tot"><td>${total}</td>${cells(all)}</tr></tbody></table></div>` +
+    `<details class="blk"><summary><h4>As text</h4></summary><pre>PSNR-Y gain at equal bitrate, dB:\n\n${esc(plain.join("\n"))}</pre></details></section>`;
 }
 
 function where(r: Results, rows: Row[], at: string): string {
@@ -175,14 +202,15 @@ function table(r: Results, rows: Row[], v: ClipsView, at: string): string {
 /** The whole page for the clips. */
 export function clipsPage(r: Results, v: ClipsView): string {
   const at = rateLabel(r, v.rate), sizes = classesOf(r), lengths = [...new Set(r.clips.map((c) => c.frames))].sort((a, b) => a - b);
-  const rows = r.clips.filter((c) => !v.size || sizeClass(c.width, c.height) === v.size).flatMap((c) => {
+  const clips = r.clips.filter((c) => !v.size || sizeClass(c.width, c.height) === v.size), rows = clips.flatMap((c) => {
     const p = c.points.find((x) => x.rate === v.rate);
     return p ? [{ c, p }] : [];
   });
   const controls = (r.rates.length > 1 ? rateSwitch(r, v.rate) : "") + (sizes.length > 1 ? seg("Picture size", "size", [["", "All sizes"], ...sizes.map((s): [string, string] => [s, s])], v.size) : "");
   const skipped = r.skipped.length ? `<details class="blk"><summary><h4>${plural(r.skipped.length, "file")} left out</h4></summary><ul>${r.skipped.map((s) => `<li><code>${esc(s.name)}</code> ${esc(s.reason)}</li>`).join("")}</ul></details>` : "";
   return `<section class="intro"><h2>${plural(r.clips.length, "clip")}${two(r) ? ", A against B" : ""}</h2>${configs(r)}` +
-    `<p class="note">${lengths.length > 1 ? `${lengths[0]} to ${lengths.at(-1)}` : lengths[0] ?? 0} frames of each at ${r.rates.map((x) => rateLabel(r, x)).join(", ")}.${r.clips.some(isCut) ? " Some clips are longer: <code>--frames 0</code> encodes them whole." : ""}</p></section>` +
+    `<p class="note">${lengths.length > 1 ? `${lengths[0]} to ${lengths.at(-1)}` : lengths[0] ?? 0} frames of each at ${r.rates.map((x) => rateLabel(r, x)).join(", ")}.${r.clips.some(isCut) ? ` Some clips are longer${r.configs[0].dir === undefined ? ": <code>--frames 0</code> encodes them whole" : ""}.` : ""}</p>` +
+    (r.pending ? `<p class="note"><b>Still measuring ${plural(r.pending, "pair")} of streams.</b> They appear here as they are done.</p>` : "") + "</section>" +
     `<div class="row controls">${controls}</div>` +
-    (rows.length ? tiles(r, rows, at) + `<div class="pair">${where(r, rows, at)}${sizes.length > 1 && !v.size ? bySize(r, rows, at) : ""}</div>` + table(r, rows, v, at) : `<p class="note">No clip has been encoded at ${at} yet.</p>`) + skipped;
+    (rows.length ? tiles(r, clips, rows, at) + (two(r) ? gains(r, clips, v) : "") + `<div class="pair">${where(r, rows, at)}${sizes.length > 1 && !v.size ? bySize(r, rows, at) : ""}</div>` + table(r, rows, v, at) : `<p class="note">There is nothing at ${at} yet.</p>`) + skipped;
 }

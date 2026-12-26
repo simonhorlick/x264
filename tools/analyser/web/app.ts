@@ -790,7 +790,7 @@ async function navigate() {
   l.at = null;
   for (const clip of l.results.clips) for (const { rate } of clip.points) if (anchorOf(clip, rate) === want) l.at = { clip, rate };
   // At another rate of the same clip, stay with the frame and the part of the picture.
-  const same = was && was.clip === l.at?.clip, { frame } = state;
+  const same = was && was.clip.name === l.at?.clip.name, { frame } = state;
   trip.abort();
   const { signal } = trip = new AbortController();
   for (const s of state.sides.splice(0)) s.client.close();
@@ -825,18 +825,39 @@ async function navigate() {
   if (clip.source && l.sources) await get("the source", [{ name: clip.name, url: l.sources + encodeURIComponent(clip.name) }], left);
 }
 
+const POLL_MS = 2000;
+/** Take over what a server still measuring has got done meanwhile. */
+async function keepUp(l: Library, url: string) {
+  while (l.results.pending) {
+    await new Promise((r) => setTimeout(r, POLL_MS));
+    try {
+      const results: Results = await readResults(url), news = results.pending !== l.results.pending;
+      l.results = results;
+      if (!l.view.rate) l.view = firstView(results);
+      if (news && overview()) renderClips();
+    } catch (e) {
+      return complain(e, "The server no longer answers: ");
+    }
+  }
+}
+const readResults = async (url: string) => JSON.parse(await (await fetched({ name: "results", url })).data.text());
+
 async function openLibrary(c: NonNullable<typeof carried.CLIPS>) {
   say("Reading the results…");
   try {
-    const results: Results = JSON.parse(await (await fetched({ name: "results", url: c.results })).data.text());
+    const results: Results = await readResults(c.results);
     if (results.version !== RESULTS_VERSION) throw new Error(`the results are of version ${results.version}, this page reads version ${RESULTS_VERSION}`);
-    if (!results.clips.length) throw new Error("the results have no clips yet; reload once one is finished");
+    if (!results.clips.length && !results.pending) {
+      const why = results.skipped.slice(0, 5).map((s) => `${s.name} ${s.reason}`).join("; ");
+      throw new Error(results.configs[0].dir === undefined ? "the results have no clips yet; reload once one is finished" : `no two streams could be compared${why && `: ${why}`}`);
+    }
     library = { results, files: c.files, sources: c.sources ?? "", view: firstView(results), at: null, scroll: [0, 0] };
   } catch (e) {
     return say(messageOf(e), true);
   }
   addEventListener("hashchange", navigate);
   navigate();
+  keepUp(library, c.results);
 }
 
 // ---------- controls ----------
@@ -866,7 +887,7 @@ function renderControls() {
   renderCrumb();
   const at = library?.at?.clip, cut = $("tl-cut");
   cut.hidden = !at || !isCut(at);
-  if (at && isCut(at)) cut.innerHTML = `The first ${at.frames} of the clip's ${at.total} frames; only these were encoded. <code>deno task clips --frames 0</code> encodes them all.`;
+  if (at && isCut(at)) cut.innerHTML = `The first ${at.frames} of the clip's ${at.total} frames; only these were encoded.${library!.results.configs[0].dir === undefined ? " <code>deno task clips --frames 0</code> encodes them all." : ""}`;
   $("views").hidden = $("ov-diff-l").hidden = !comparing();
   const chip = (tag: string, text: string) => `<span class="chip">${tag ? `<b>${tag}</b>` : ""}<span>${text}</span><button type="button" data-remove="${tag || "A"}" aria-label="Close ${esc(text)}">×</button></span>`;
   $("files").innerHTML = state.sides.map((s) => chip(s.tag, esc(s.name) + (s.traceName ? ` <small>+ ${esc(s.traceName)}</small>` : ""))).join("") +

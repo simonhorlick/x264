@@ -1,12 +1,12 @@
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  Clip, clipBdRate, clipTimeChange, Config, differing, kbps, mean, Point, rateLabel, Results, RESULTS_VERSION, sizeChange, sizeClass, spread,
+  Clip, CLIPS, clipBdRate, clipTimeChange, Config, differing, kbps, mean, Point, rateLabel, Results, RESULTS_VERSION, sizeChange, sizeClass, spread,
 } from "./clips.ts";
 import type { About, Outcome, Task } from "./clips_worker.ts";
-import { ByteSource, Y4m } from "./y4m.ts";
+import { fileSource } from "./files.ts";
+import { Y4m } from "./y4m.ts";
 
-const CLIPS = "/mnt/pool/testclips";
 const USAGE = `usage: clips -o <dir> [options] [clip.y4m or directory ...]
 Encodes every clip at several rates with one configuration, or with two to compare them, and
 writes the results where "deno task web <dir>" shows them. Clips default to ${CLIPS}.
@@ -87,16 +87,7 @@ interface Found extends Omit<Clip, "points"> {
 function inspect(path: string): Found {
   const f = Deno.openSync(path);
   try {
-    const { size, mtime } = f.statSync();
-    const src: ByteSource = {
-      size,
-      read(offset, length) {
-        const b = new Uint8Array(length);
-        f.seekSync(offset, Deno.SeekMode.Start);
-        return b.subarray(0, f.readSync(b) ?? 0);
-      },
-    };
-    const y = new Y4m(src), n = frames ? Math.min(frames, y.count) : y.count;
+    const { size, mtime } = f.statSync(), y = new Y4m(fileSource(f)), n = frames ? Math.min(frames, y.count) : y.count;
     if (y.interlaced) throw new Error("interlaced");
     if (!n) throw new Error("holds no whole frame");
     return {

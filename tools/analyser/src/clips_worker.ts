@@ -1,8 +1,7 @@
 // Encodes one clip at one rate with each configuration, and measures and compares the streams.
 import type { Encode, Point } from "./clips.ts";
-import { compareSignatures, DIFF_KINDS, signature } from "./diff.ts";
-import { Decoded, Stream } from "./stream.ts";
-import { GROUPS, summarise } from "./summary.ts";
+import { About, aboutOf, blank, tally } from "./measure.ts";
+import { Stream } from "./stream.ts";
 
 export interface Side {
   x264: string;
@@ -20,11 +19,7 @@ export interface Task {
   rate: number;
   sides: Side[];
 }
-/** What the encoder says it is and how it was set. */
-export interface About {
-  version: string;
-  settings: Record<string, string>;
-}
+export type { About };
 export type Outcome = { id: number; point: Point; about: About[] } | { id: number; error: string };
 
 const last = (s: string) => s.trim().split(/[\r\n]+/).at(-1) ?? "";
@@ -46,18 +41,9 @@ async function encode(t: Task, s: Side): Promise<Encode & { data: Uint8Array }> 
   }
   const db = (i: number) => psnr[i] === "inf" ? Infinity : +psnr[i];
   return {
-    stream: s.stream, trace: s.trace, bits: GROUPS.map(() => 0), qp: 0, intra: 0, inter: 0, skip: 0, psnr: [db(1), db(2), db(3)], ssim: +ssim[1], seconds,
+    ...blank(s.stream, s.trace), psnr: [db(1), db(2), db(3)], ssim: +ssim[1], seconds,
     data: await Deno.readFile(`${t.dir}/${s.stream}`),
   };
-}
-
-function add(e: Encode, dec: Decoded, frames: number) {
-  const s = summarise(dec);
-  if (Math.abs(s.residue) > 1e-3 || !s.closed) throw new Error(`frame ${s.display} of ${e.stream}: the bits do not add up`);
-  GROUPS.forEach((g, i) => e.bits[i] += s.bits[g]);
-  // The settings string is longer the more is set, which at low rates outweighs what is being measured.
-  e.bits[GROUPS.indexOf("overhead")] -= dec.overhead.sei;
-  e.qp += s.qp / frames, e.intra += s.intra, e.inter += s.inter, e.skip += s.skip;
 }
 
 /** Reads what is going to be encoded, so that the first encoder does not spend its time waiting for the disk. */
@@ -76,20 +62,12 @@ async function run(t: Task): Promise<Outcome> {
   const encodes: (Encode & { data?: Uint8Array })[] = [];
   // One after the other, so that both run under about the same load.
   for (const s of t.sides) encodes.push(await encode(t, s));
-  const streams = encodes.map((e) => new Stream(e.data!)), [a, b] = streams;
+  const streams = encodes.map((e) => new Stream(e.data!));
   for (const e of encodes) delete e.data;
-  if (b && a.pics.length !== b.pics.length) throw new Error(`the streams have ${a.pics.length} and ${b.pics.length} frames`);
-  const diff = b ? DIFF_KINDS.map(() => 0) : null;
-  for (let f = 0; f < a.pics.length; f++) {
-    const decs = streams.map((s) => s.decode(s.order[f], { coefs: !!b }));
-    decs.forEach((d, i) => add(encodes[i], d, a.pics.length));
-    if (!diff) continue;
-    const [x, y] = decs.map((d, i) => signature(d, (id) => streams[i].pics[id].display));
-    compareSignatures(x, y).counts.forEach((c, k) => diff[k] += c);
-  }
+  const diff = tally(streams, encodes);
   return {
     id: t.id, point: { rate: t.rate, a: encodes[0], b: encodes[1] ?? null, diff },
-    about: streams.map((s) => ({ version: s.x264 ? `core ${s.x264.core} ${s.x264.version}`.trim() : "unknown", settings: { ...s.x264?.options, "bit depth": String(s.sps!.bitDepth) } })),
+    about: streams.map(aboutOf),
   };
 }
 

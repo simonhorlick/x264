@@ -71,7 +71,7 @@ more clips later: what is there and was made the same way is kept. Changing
 `--frames` encodes all but the shortest clips again.
 `deno task clips --help` lists all options.
 
-The page then opens on an overview: BD-rate on luma PSNR and SSIM, size, quality,
+The page then opens on an overview: PSNR at the same bitrate, BD-rate on luma PSNR and SSIM, size, quality,
 blocks decided differently and time, over all clips, by picture size and by clip,
 and which kinds of bits the change came from. Click a clip to open its streams,
 traces and source in the page described above, and "All clips" or the browser's
@@ -92,6 +92,34 @@ Traces are most of what is stored: about 3 GB for 1000 frames of a 1080p clip
 with two configurations at four rates. `--no-trace` leaves them out. The page
 unpacks the traces of the clip it shows, to about 2.6 GB each at 1080p and 11 GB
 at 4K for 1000 frames, which the browser has to find room for on its disk.
+
+## Two directories of encodes
+
+Encodes made in some other way are compared by naming the two directories they are in:
+
+    deno task web ../../../x264-master ../../../x264-skip-fix
+    deno task web --source ~/x264-clips old new        # sources from elsewhere than /mnt/pool/testclips
+
+This opens on the same overview, A being the first directory. Its first table has the difference in luma PSNR at
+the same bitrate for every clip and rate, also as text to paste into a commit message. Clips open as above.
+
+The names of the streams say what belongs together: each has to contain the name of its source without `.y4m`, and
+should contain the rate as in `crf23`, `qp30` or `bitrate500`. Other words are optional. They tell apart several
+encodes of a clip at the same rate, say of two presets, and those before the name of the clip may differ between the
+directories: `foreman_cif-crf23-slow.264` goes with `new_foreman_cif-crf23-slow.264`. Without a rate in the name,
+the one x264 left in the stream is used. The name comes first, so an encode at CRF 22.7 that is to match the size of
+another at CRF 23 is called `crf23` like that. What found no partner or cannot be read is listed with the reason.
+
+At which bitrate PSNR is compared: the CRFs of a clip give a curve of PSNR over bitrate for each directory. For each
+rate, B's curve is read at A's bitrate. If B has no encode that large or small, A's curve is read at B's bitrate. That
+takes two rates or more. A clip with one rate only gets the plain difference, marked ≈, if the sizes are within 2%.
+
+PSNR and SSIM are measured against the source from what a decoder shows. That takes some seconds for a pair of CIF
+streams and a minute or two for 100 frames at 4K. It goes on in the background while the page shows what is there, and
+is done only once: the figures are kept in `~/.cache/x264-analyser`. The directories are looked at again whenever the page is loaded, so they
+can still be filled. Nothing is written to them. `--jobs` sets how many pairs are measured at a time.
+
+The page is served to this machine only. For others, name the address to listen at with `--host`.
 
 ## Command line
 
@@ -136,6 +164,8 @@ the ledger residue; anything but zero is a parser bug.
     src/cli.ts        command line, cli_diff.ts for two streams
     src/clips.ts      results over many clips and the figures drawn from them
     src/cli_clips.ts  encodes the clips; clips_worker.ts does one at one rate
+    src/dirs.ts       pairs up two directories of encodes; dirs_worker.ts measures one pair
+    src/measure.ts    bits, differences, PSNR and SSIM of whole streams
     web/engine.ts     everything that runs in the worker, one per stream; client.ts talks to it
     web/app.ts        state and controls of the page
     web/clips.ts      the overview of all clips
@@ -170,7 +200,8 @@ the source must equal x264's. MB-tree offsets must follow from the traced costs,
 and the stream must be byte-identical with and without tracing. Comparison is
 checked on streams that decide the same with different entropy coders, and
 against the trace of one stream for a pair that does not. A run over two clips
-is checked against the streams it wrote. All of this is done at 8 and at 10 bits,
+is checked against the streams it wrote, and what is measured in two directories
+against what x264 said about its encodes. All of this is done at 8 and at 10 bits,
 from sources of either depth.
 
 Set `FFMPEG` to use a particular ffmpeg. Of the page only the overview's

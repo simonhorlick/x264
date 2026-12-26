@@ -115,16 +115,24 @@ export const psnr = (ssd: number, n: number, depth: number) => ssd ? 10 * Math.l
 /** What to multiply a squared error by to have it in steps of 8 bits, so that it means the same at any depth. */
 export const errorScale = (depth: number) => 1 / 4 ** (depth - 8);
 
-/** Squared error over the visible part of a picture: luma, and both chroma planes. */
-export function frameSsd(a: Planes, b: Planes, sps: { width: number; height: number; crop: number[] }): [number, number] {
-  const out: [number, number] = [0, 0];
+interface Visible {
+  width: number;
+  height: number;
+  crop: number[];
+}
+/** Squared error over the visible part of each plane. */
+export function planeSsd(a: Planes, b: Planes, sps: Visible): [luma: number, cb: number, cr: number] {
   const plane = (p: Samples, q: Samples, stride: number, x0: number, y0: number, w: number, h: number) => {
     let s = 0;
     for (let y = y0; y < y0 + h; y++) for (let i = y * stride + x0, e = i + w; i < e; i++) s += (p[i] - q[i]) ** 2;
     return s;
   };
   const x = sps.crop[0], y = sps.crop[2], w = sps.width, h = sps.height;
-  out[0] = plane(a.y, b.y, a.w, x * 2, y * 2, w, h);
-  for (const [p, q] of [[a.u, b.u], [a.v, b.v]]) out[1] += plane(p, q, a.w / 2, x, y, w / 2, h / 2);
-  return out;
+  const chroma = (p: Samples, q: Samples) => plane(p, q, a.w / 2, x, y, w / 2, h / 2);
+  return [plane(a.y, b.y, a.w, x * 2, y * 2, w, h), chroma(a.u, b.u), chroma(a.v, b.v)];
+}
+/** The same with both chroma planes together. */
+export function frameSsd(a: Planes, b: Planes, sps: Visible): [luma: number, chroma: number] {
+  const [y, u, v] = planeSsd(a, b, sps);
+  return [y, u + v];
 }

@@ -4,11 +4,13 @@
 // Checks that the rest of the trace is consistent with the stream and itself.
 // Also checks that tracing leaves the stream unchanged, and that comparing two
 // streams finds the differences there are and no others, and that a run over
-// several clips adds up.
+// several clips adds up, as do two directories of encodes made by hand.
 //
 //   deno task test [clip.y4m ...]        clips default to $X264_CLIPS/*_cif.y4m
 import { createHash } from "node:crypto";
-import { bdRate, clipBdRate, differing, groupChange, kbps, mean, Results, sizeChange, totalBits } from "../src/clips.ts";
+import { bdRate, Clip, clipBdRate, clipGain, differing, gainAt, groupChange, kbps, mean, Results, sizeChange, totalBits } from "../src/clips.ts";
+import { Directories, Encoded, pairUp, readName, readRate } from "../src/dirs.ts";
+import { blank } from "../src/measure.ts";
 import { compareSignatures, DIFF_KINDS, signature } from "../src/diff.ts";
 import { Reconstructor } from "../src/recon.ts";
 import { type PicInfo, Stream } from "../src/stream.ts";
@@ -453,6 +455,93 @@ if (!only || "clips, bd-rate".includes(only)) {
   const ok = Math.abs(times(1)) < 1e-9 && Math.abs(times(0.9) + 10) < 1e-6 && Math.abs(times(1.25) - 25) < 1e-6 && Number.isNaN(apart);
   console.log(`${ok ? "ok  " : "FAIL"}  clips, bd-rate`);
   if (!ok) failures++;
+}
+if (!only || "directories, pairing".includes(only)) {
+  const bad: string[] = [], names = ["foreman_cif", "foreman_cif_15fps", "haibane_pan"];
+  const is = (what: string, got: unknown, want: unknown) => JSON.stringify(got) === JSON.stringify(want) || bad.push(`${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+  is("plain name", readName("foreman_cif-crf23.264", names), { clip: "foreman_cif", before: "", after: "" });
+  is("longer clip", readName("foreman_cif_15fps_crf23.264", names), { clip: "foreman_cif_15fps", before: "", after: "" });
+  is("labels", readName("skip-fix_haibane_pan-crf22.5-medium.264", names), { clip: "haibane_pan", before: "skip-fix", after: "medium" });
+  is("part of a word", readName("myhaibane_pan2.264", names), null);
+  is("rate of the name", readRate("a-crf23-slow.264", { rc: "crf", crf: "22.7" }), { mode: "crf", value: 23 });
+  is("rate of the stream", readRate("a.264", { rc: "cqp", qp: "30" }), { mode: "qp", value: 30 });
+  is("no rate", readRate("a.264", undefined), null);
+  const pair = (a: string[], b: string[]) => {
+    const [x, y] = [a, b].map((l) => l.map((file): Encoded => ({ file, rate: readRate(file, undefined)!, ...readName(file, names)! }))), r = pairUp(x, y);
+    return [r.pairs.map((p) => `${p.name}: ${p.a.file} ${p.b.file}`).sort(), r.alone.map((f) => f.file)];
+  };
+  is("same names", pair(["haibane_pan-crf23.264"], ["haibane_pan-crf23.264"]), [["haibane_pan: haibane_pan-crf23.264 haibane_pan-crf23.264"], []]);
+  is("label on one side", pair(["haibane_pan-crf23-medium.264", "haibane_pan-crf23-slow.264"], ["new_haibane_pan-crf23-slow.264", "new_haibane_pan-crf23-medium.264"]), [
+    ["haibane_pan-medium: haibane_pan-crf23-medium.264 new_haibane_pan-crf23-medium.264", "haibane_pan-slow: haibane_pan-crf23-slow.264 new_haibane_pan-crf23-slow.264"], [],
+  ]);
+  is("nothing alike but clip and rate", pair(["haibane_pan-crf23-old.264"], ["haibane_pan-crf23-new.264"]), [["haibane_pan: haibane_pan-crf23-old.264 haibane_pan-crf23-new.264"], []]);
+  is("which one?", pair(["haibane_pan-crf23-old.264"], ["haibane_pan-crf23-x.264", "haibane_pan-crf23-y.264"]), [[], ["haibane_pan-crf23-old.264", "haibane_pan-crf23-x.264", "haibane_pan-crf23-y.264"]]);
+  is("another rate", pair(["haibane_pan-crf23.264"], ["haibane_pan-crf24.264"]), [[], ["haibane_pan-crf23.264", "haibane_pan-crf24.264"]]);
+  console.log(`${bad.length ? "FAIL" : "ok  "}  directories, pairing`);
+  for (const b of bad) console.log(`        ${b}`);
+  if (bad.length) failures++;
+}
+if (!only || "directories, gain".includes(only)) {
+  // By hand: on a curve that is straight over the logarithm of the size, a constant distance is that distance, and
+  // saving a tenth of the bits is worth what the slope says.
+  const at = (bits: number, psnr: number) => ({ ...blank(""), bits: [bits], psnr: [psnr, 0, 0] as [number, number, number], ssim: 0.9 }), slope = 5;
+  const clip = (sizes: number[], factor: number, more: number): Clip => ({
+    name: "c", width: 16, height: 16, fps: 25, frames: 1, source: null,
+    points: sizes.map((s, i) => ({ rate: i, a: at(s, slope * Math.log(s)), b: at(s * factor, slope * Math.log(s) + more), diff: null })),
+  });
+  const near = (c: Clip, want: number) => [clipGain(c, "psnr"), ...c.points.map((p) => gainAt(c, p, "psnr"))].every((v) => Number.isNaN(want) ? Number.isNaN(v) : Math.abs(v - want) < 1e-9);
+  const four = [1000, 2500, 5000, 12000], tenth = -slope * Math.log(0.9);
+  const ok = near(clip(four, 1, 0.5), 0.5) && near(clip(four, 0.9, 0), tenth) && near(clip(four, 1 / 0.9, 0), -tenth) && near(clip([1000], 1.01, 0.3), 0.3) && near(clip([1000], 0.9, 0.3), NaN);
+  console.log(`${ok ? "ok  " : "FAIL"}  directories, gain`);
+  if (!ok) failures++;
+}
+if (!only || "directories, measuring".includes(only)) {
+  const bad: string[] = [], dirs = ["old", "new"].map((d) => `${tmp}/${d}`), cache = `${tmp}/cache`, clip = clips[0], name = clip.split("/").pop()!.replace(/\.y4m$/, "");
+  const settle = async () => {
+    const d = new Directories(dirs[0], dirs[1], { sources: [clip.replace(/\/[^/]*$/, "")], cache, jobs: 2 }), first = await d.results();
+    let r = first;
+    while (r.pending) await new Promise((ok) => setTimeout(ok, 50)), r = await d.results();
+    return { first, r, d };
+  };
+  try {
+    const said = new Map<string, [number, number]>();
+    for (const [i, opts] of ["--output-depth 10", "--subme 1 --me dia --ref 1"].entries()) {
+      await Deno.mkdir(dirs[i]);
+      for (const crf of ["24", "30", "36"]) {
+        // Without B-frames x264 measures what a decoder shows.
+        const file = `${i ? "new_" : ""}${name}-crf${crf}.264`, { stderr } = await new Deno.Command(X264, {
+          args: [...opts.split(" "), "--bframes", "0", "--threads", "1", "--crf", crf, "--frames", "12", "--psnr", "--ssim", "--no-progress", "-o", `${dirs[i]}/${file}`, clip],
+        }).output();
+        const log = new TextDecoder().decode(stderr);
+        said.set(`${"ab"[i]}/${file}`, [Number(/PSNR Mean Y:([\d.]+) .*kb\/s/.exec(log)?.[1]), Number(/SSIM Mean Y:([\d.]+)/.exec(log)?.[1])]);
+      }
+    }
+    await Deno.writeTextFile(`${dirs[0]}/notes.txt`, "not a stream");
+    await Deno.copyFile(`${dirs[0]}/${name}-crf24.264`, `${dirs[0]}/${name}-crf25.264`);
+    const { first, r, d } = await settle(), c = r.clips[0];
+    if (first.pending !== 3) bad.push(`${first.pending} pairs to measure at first`);
+    if (r.clips.length !== 1 || c.name !== name || c.points.length !== 3) bad.push(`found ${r.clips.map((c) => `${c.name} at ${c.points.length} rates`).join(", ") || "no clip"}`);
+    if (r.skipped.length !== 1 || !r.skipped[0].reason.includes("no counterpart")) bad.push(`left out ${JSON.stringify(r.skipped)}`);
+    for (const p of c.points) for (const e of [p.a, p.b!]) {
+      const [psnr, ssim] = said.get(e.stream) ?? [NaN, NaN];
+      // x264 prints this many digits, and sums SSIM in single precision.
+      if (!(Math.abs(e.psnr[0] - psnr) < 0.0011)) bad.push(`${e.stream}: PSNR ${e.psnr[0]}, x264 says ${psnr}`);
+      if (!(Math.abs(e.ssim - ssim) < 2e-5)) bad.push(`${e.stream}: SSIM ${e.ssim}, x264 says ${ssim}`);
+      if (await d.stream(e.stream) !== `${dirs["ab".indexOf(e.stream[0])]}/${e.stream.slice(2)}`) bad.push(`${e.stream} is not served`);
+    }
+    if (!(clipGain(c, "psnr") < 0 && clipBdRate(c, "psnr") > 0)) bad.push(`the worse one gains ${clipGain(c, "psnr")} dB, ${clipBdRate(c, "psnr")}%`);
+    if (await d.stream("a/notes.txt") || await d.stream("a/../new/x")) bad.push("serves what is not in the results");
+    if ((await d.source(name))?.path !== clip) bad.push("the source is not served");
+    const stray = /undefined|NaN|Infinity|\[object/.exec(clipsPage(r, firstView(r)));
+    if (stray) bad.push(`the page says ${stray[0]}`);
+    if ((await settle()).first.pending) bad.push("measures again what is known");
+    runs += 6;
+  } catch (e) {
+    bad.push((e as Error).message);
+  }
+  console.log(`${bad.length ? "FAIL" : "ok  "}  directories, measuring`);
+  for (const b of bad.slice(0, 8)) console.log(`        ${b}`);
+  if (bad.length) failures++;
 }
 if (!only || "page".includes(only)) {
   // The bundler has a parser of its own, which can refuse what the type checker accepts.
