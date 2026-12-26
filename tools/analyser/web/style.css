@@ -5,6 +5,7 @@
   --grid:#e3e5e9; --axis:#c3c7cd; --border:rgba(17,21,25,.14); --wash:rgba(17,21,25,.055); --sel:rgba(17,21,25,.10);
   --stage:#17191c; --bad:#b3261e; --less:#2a78d6; --more:#e34948;
   --g0:#2a78d6; --g1:#eb6834; --g2:#1baf7a; --g3:#eda100; --g4:#e87ba4; --g5:#008300; --g6:#a2a7af;
+  --a:var(--g0); --b:var(--g1);
   --f-body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
   --f-mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
   --f-head:"IBM Plex Sans Condensed","IBM Plex Sans",system-ui,sans-serif;
@@ -199,6 +200,29 @@ tr.rate td{color:var(--ink-2)}
 .dbar i{position:absolute;top:0;bottom:0}
 .dbar .less{right:50%;background:var(--less);border-radius:3px 0 0 3px}
 .dbar .up{left:50%;background:var(--more);border-radius:0 3px 3px 0}
+.graphs{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,270px),1fr));gap:14px 18px}
+.graphs figure{position:relative;min-width:0}
+.graphs figcaption{display:flex;gap:8px;align-items:baseline;font-size:12.5px;white-space:nowrap;max-width:440px}
+.graphs a{min-width:0;overflow:hidden;text-overflow:ellipsis;color:inherit;text-decoration-color:var(--axis);text-underline-offset:3px}
+.graphs a:hover{text-decoration-color:currentColor}
+.graphs small{flex:none;font-family:var(--f-mono);color:var(--ink-2)}
+.graphs .tip{top:30px;left:34px;min-width:0}
+.graphs .tip.low{top:auto;left:auto;bottom:74px;right:4px}
+.key{display:inline-block;width:16px;height:2px;border-radius:1px;vertical-align:middle;margin-right:6px}
+.legend .key{margin-right:0}
+.key.a{background:var(--a)}.key.b{background:var(--b)}
+.rd{display:block;width:100%;max-width:440px;touch-action:pan-y;cursor:crosshair}
+.rd text{font-family:var(--f-mono);font-size:10px;fill:var(--muted)}
+.rd .grid{stroke:var(--grid);stroke-width:1}
+.rd .zero{stroke:var(--axis);stroke-width:1}
+.rd .line{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.rd .line.a{stroke:var(--a)}.rd .line.b{stroke:var(--b)}
+.rd circle{stroke:var(--surface);stroke-width:2;paint-order:stroke}
+.rd circle.a{fill:var(--a)}.rd circle.b{fill:var(--b)}
+.rd .gain{fill:none;stroke:var(--ink-2);stroke-width:1.5;stroke-linejoin:round}
+.rd .plus{fill:var(--ink-2);opacity:.14}.rd .minus{fill:var(--bad);opacity:.35}
+.rd .probe{display:none}.probing .rd .probe{display:inline}
+.rd .probe line{stroke:var(--ink-2);stroke-width:1}
 .clips ul{margin:0;padding-left:18px;font-size:12.5px;color:var(--ink-2)}
 
 @media (min-width:921px){

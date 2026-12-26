@@ -19,6 +19,7 @@ import { Unsupported } from "../src/params.ts";
 import { CLASS_NAMES } from "../src/pic.ts";
 import { frameSsd, mbSsd, psnr, Y4m } from "../src/y4m.ts";
 import { clipsPage, firstView } from "../web/clips.ts";
+import { graph, hasGraph, probe, W } from "../web/graph.ts";
 import { buildPage } from "../scripts/build.ts";
 
 const ROOT = new URL("../../../", import.meta.url).pathname;
@@ -495,6 +496,26 @@ if (!only || "directories, gain".includes(only)) {
   const ok = near(clip(four, 1, 0.5), 0.5) && near(clip(four, 0.9, 0), tenth) && near(clip(four, 1 / 0.9, 0), -tenth) && near(clip([1000], 1.01, 0.3), 0.3) && near(clip([1000], 0.9, 0.3), NaN);
   console.log(`${ok ? "ok  " : "FAIL"}  directories, gain`);
   if (!ok) failures++;
+  // At the marks of A, the graph has to say what the table does.
+  const bad: string[] = [], read = (s: string) => [...s.matchAll(/class="n">([^ ]+) dB/g)].map((m) => Number(m[1].replace("−", "-").replace("+", "")));
+  for (const c of [clip(four, 0.9, 0.3), clip(four, 1.1, -0.2), clip([1000, 1500], 0.95, 0)]) {
+    const svg = graph(c), marks = [...svg.matchAll(/<circle class="a" cx="([\d.]+)"/g)].map((m) => Number(m[1]));
+    if (/NaN|undefined|Infinity/.test(svg) || marks.length !== c.points.length) bad.push(`${marks.length} marks: ${svg.slice(0, 200)}`);
+    c.points.forEach((p, i) => {
+      const [a, b, d] = read(probe(c, marks[i] / W).text);
+      // Marks are placed to a tenth of a unit, and values are read to a hundredth.
+      if (!(Math.abs(a - p.a.psnr[0]) <= 0.02) || !Number.isNaN(b) && !(Math.abs(d - gainAt(c, p, "psnr")) <= 0.02)) bad.push(`${a}, ${b}, ${d} at point ${i}, not ${p.a.psnr[0]} and ${gainAt(c, p, "psnr")}`);
+    });
+  }
+  if (hasGraph(clip([1000], 1.01, 0.3))) bad.push("draws a curve through one point");
+  // Labels as they are read: the strip has its zero and how far it goes to the side that matters, and bitrates are not rounded.
+  const labels = (c: Clip) => [...graph(c).matchAll(/<text[^>]*>([^<]*)</g)].map((m) => m[1]);
+  for (const [more, want] of [[-0.7, "−0.5"], [0.7, "+0.5"], [-2.5, "−2"]] as const) if (!labels(clip(four, 1, more)).includes(want)) bad.push(`no ${want} for ${more} dB: ${labels(clip(four, 1, more))}`);
+  const narrow = clip([44680, 71080], 1, 0.1);
+  if (!labels(narrow).includes("1.25k")) bad.push(`${narrow.points.map((p) => kbps(narrow, p.a)).join(" to ")} kb/s is labelled ${labels(narrow)}`);
+  console.log(`${bad.length ? "FAIL" : "ok  "}  directories, graph`);
+  for (const b of bad.slice(0, 6)) console.log(`        ${b}`);
+  if (bad.length) failures++;
 }
 if (!only || "directories, measuring".includes(only)) {
   const bad: string[] = [], dirs = ["old", "new"].map((d) => `${tmp}/${d}`), cache = `${tmp}/cache`, clip = clips[0], name = clip.split("/").pop()!.replace(/\.y4m$/, "");

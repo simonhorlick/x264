@@ -72,7 +72,7 @@ more clips later: what is there and was made the same way is kept. Changing
 `--frames` encodes all but the shortest clips again.
 `deno task clips --help` lists all options.
 
-The page then opens on an overview: PSNR at the same bitrate, BD-rate on luma PSNR and SSIM, size, quality,
+The page then opens on an overview: PSNR over bitrate as a graph for each clip, PSNR at the same bitrate, BD-rate on luma PSNR and SSIM, size, quality,
 blocks decided differently and time, over all clips, by picture size and by clip,
 and which kinds of bits the change came from. Click a clip to open its streams,
 traces and source in the page described above, and "All clips" or the browser's
@@ -101,7 +101,7 @@ Encodes made in some other way are compared by naming the two directories they a
     deno task web ../../../x264-master ../../../x264-skip-fix
     deno task web --source ~/x264-clips old new        # sources from elsewhere than /mnt/pool/testclips
 
-This opens on the same overview, A being the first directory. Its first table has the difference in luma PSNR at
+This opens on the same overview, A being the first directory. Point at a graph to read it off. The first table has the difference in luma PSNR at
 the same bitrate for every clip and rate, also as text to paste into a commit message. Clips open as above.
 
 The names of the streams say what belongs together: each has to contain the name of its source without `.y4m`, and
@@ -169,7 +169,7 @@ the ledger residue; anything but zero is a parser bug.
     src/measure.ts    bits, differences, PSNR and SSIM of whole streams
     web/engine.ts     everything that runs in the worker, one per stream; client.ts talks to it
     web/app.ts        state and controls of the page
-    web/clips.ts      the overview of all clips
+    web/clips.ts      the overview of all clips; graph.ts draws PSNR over bitrate
     web/paint.ts      the picture; layers.ts has the figures it can be coloured by
     web/timeline.ts   the chart; panels.ts the text beside the picture
     web/serve.ts      local server

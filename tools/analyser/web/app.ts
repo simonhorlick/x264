@@ -8,6 +8,7 @@ import { Client, Closed } from "./client.ts";
 import { clipsPage, ClipsView, firstView, rateSwitch } from "./clips.ts";
 import { compareSignatures, FrameView, MbView, PixelView, Remote, ScanItem, StreamIndex } from "./engine.ts";
 import { esc, GROUP_LABELS, int, num, pct, short, signed, TYPE_NAMES } from "./format.ts";
+import { probe } from "./graph.ts";
 import { Layer, PIC_LAYERS, TRACE_LAYERS } from "./layers.ts";
 import { differenceToRgba, DIVERGING, draw, gradient, planesToRgba, scaleOf, SEQUENTIAL, TINTS, View } from "./paint.ts";
 import { blockPanel, framePanel, OpenState, PanelSide, streamPanel, Thumb } from "./panels.ts";
@@ -751,10 +752,11 @@ const overview = () => !!library && !library.at && !state.sides.length;
 function renderClips() {
   if (!library) return;
   const box = $("clips"), was = (document.activeElement as HTMLElement | null)?.dataset ?? {}, wide = () => box.querySelector<HTMLElement>(".by-clip");
-  const { act, value } = was, left = wide()?.scrollLeft ?? 0;
+  const { act, value } = was, left = wide()?.scrollLeft ?? 0, tall = () => [...box.querySelectorAll<HTMLElement>(".tall")], tops = tall().map((e) => e.scrollTop);
   box.innerHTML = clipsPage(library.results, library.view);
   const table = wide();
   if (table) table.scrollLeft = left;
+  tall().forEach((e, i) => e.scrollTop = tops[i] ?? 0);
   // The button just used was replaced by its successor.
   if (act) [...box.querySelectorAll<HTMLElement>("[data-act]")].find((b) => b.dataset.act === act && b.dataset.value === value)?.focus({ preventScroll: true });
 }
@@ -785,6 +787,20 @@ function clipsClick(e: Event) {
   else if (act === "sort") v.down = v.sort === value && !v.down, v.sort = value;
   else if (act === "open") v.open.delete(value) || v.open.add(value);
   renderClips();
+}
+
+/** Read a graph off at the pointer. */
+function clipsPoint(e: PointerEvent) {
+  const f = (e.target as Element).closest?.("svg.rd")?.closest<HTMLElement>("figure"), c = f && library?.results.clips.find((x) => x.name === f.dataset.clip);
+  for (const x of $("clips").querySelectorAll<HTMLElement>(".probing")) if (x !== f) x.classList.remove("probing"), x.querySelector<HTMLElement>(".tip")!.hidden = true;
+  if (!f || !c) return;
+  const svg = f.querySelector<SVGSVGElement>("svg")!, box = svg.getBoundingClientRect(), p = probe(c, (e.clientX - box.left) / box.width), tip = f.querySelector<HTMLElement>(".tip")!;
+  f.classList.add("probing");
+  svg.querySelector(".probe")!.innerHTML = p.marks;
+  tip.innerHTML = p.text;
+  tip.hidden = false;
+  // The curves rise, which leaves the upper left free, and the lower right.
+  tip.classList.toggle("low", !p.right);
 }
 
 /** Go where the address says: to the streams of a clip, or to the overview. */
@@ -942,6 +958,8 @@ function connect() {
   });
 
   for (const id of ["clips", "crumb"]) $(id).addEventListener("click", clipsClick);
+  // Scrolling moves the graphs under a pointer at rest, which only pointerover tells.
+  for (const type of ["pointermove", "pointerover", "pointerleave"] as const) $("clips").addEventListener(type, clipsPoint);
 
   click("prev", () => step(-1)), click("next", () => step(1));
   input("frame-no").addEventListener("change", () => go(Math.round(+input("frame-no").value) || 0));

@@ -131,10 +131,10 @@ function area(x: number[], y: number[], lo: number, hi: number): number {
 }
 
 /** Value of that curve at `v`, which is within its range. */
-function valueAt(x: number[], y: number[], v: number): number {
+function valueAt(x: number[], y: number[], m: number[], v: number): number {
   let i = 0;
   while (i + 2 < x.length && v > x[i + 1]) i++;
-  const [p, q, r, t] = piece(x, y, slopes(x, y), i), d = v - x[i];
+  const [p, q, r, t] = piece(x, y, m, i), d = v - x[i];
   return p + d * (q + d * (r + d * t));
 }
 
@@ -163,13 +163,24 @@ export function clipBdRate(c: Clip, by: Quality): number {
   return bdRate(curve("a"), curve("b"));
 }
 
-/** Quality over the logarithm of the size, or null without two points. */
-function qualityCurve(encodes: (Encode | null)[], by: Quality): { x: number[]; y: number[]; has: (x: number) => boolean } | null {
+/** Quality over the natural logarithm of the size in bits, as a piecewise cubic through the encodes. */
+export interface Curve {
+  x: number[];
+  y: number[];
+  /** Slopes at these points. */
+  m: number[];
+  has: (x: number) => boolean;
+  at: (x: number) => number;
+}
+/** Null without two points. */
+function qualityCurve(encodes: (Encode | null)[], by: Quality): Curve | null {
   const s = encodes.flatMap((e) => e && Number.isFinite(qualityOf(e, by)) ? [[Math.log(totalBits(e)), qualityOf(e, by)]] : []).sort((a, b) => a[0] - b[0]);
   const l = s.filter((v, i) => !i || v[0] > s[i - 1][0]), x = l.map((v) => v[0]);
-  return l.length < 2 ? null : { x, y: l.map((v) => v[1]), has: (v) => v >= x[0] && v <= x.at(-1)! };
+  if (l.length < 2) return null;
+  const y = l.map((v) => v[1]), m = slopes(x, y);
+  return { x, y, m, has: (v) => v >= x[0] && v <= x.at(-1)!, at: (v) => valueAt(x, y, m, v) };
 }
-const bothCurves = (c: Clip, by: Quality) => [qualityCurve(c.points.map((p) => p.a), by), qualityCurve(c.points.map((p) => p.b), by)];
+export const bothCurves = (c: Clip, by: Quality): [a: Curve | null, b: Curve | null] => [qualityCurve(c.points.map((p) => p.a), by), qualityCurve(c.points.map((p) => p.b), by)];
 
 /** Percent two encodes may differ in size to pass as having the same. One percent is worth some 0.05 dB. */
 const MATCHED = 2;
@@ -185,8 +196,8 @@ export function gainAt(c: Clip, p: Point, by: Quality): number {
   if (!p.b) return NaN;
   if (isMatched(c)) return qualityOf(p.b, by) - qualityOf(p.a, by);
   const [a, b] = bothCurves(c, by), [xa, xb] = [p.a, p.b].map((e) => Math.log(totalBits(e)));
-  if (b?.has(xa)) return valueAt(b.x, b.y, xa) - qualityOf(p.a, by);
-  return a?.has(xb) ? qualityOf(p.b, by) - valueAt(a.x, a.y, xb) : NaN;
+  if (b?.has(xa)) return b.at(xa) - qualityOf(p.a, by);
+  return a?.has(xb) ? qualityOf(p.b, by) - a.at(xb) : NaN;
 }
 
 /** The same averaged over the bitrates both reach (Bjøntegaard delta PSNR). */

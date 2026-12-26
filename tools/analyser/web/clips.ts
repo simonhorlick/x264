@@ -5,6 +5,7 @@ import {
 import { diffOptions } from "../src/diff.ts";
 import { GROUPS } from "../src/summary.ts";
 import { esc, GROUP_LABELS, num, signed } from "./format.ts";
+import { graph, hasGraph } from "./graph.ts";
 
 /** What the reader chose. */
 export interface ClipsView {
@@ -136,6 +137,17 @@ function tiles(r: Results, clips: Clip[], rows: Row[], at: string): string {
   ]);
 }
 
+const link = (c: Clip, v: ClipsView) => `<a href="#${anchorOf(c, c.points.some((p) => p.rate === v.rate) ? v.rate : c.points[0].rate)}">${esc(c.name)}</a>`;
+
+/** PSNR over bitrate for every clip, in the order of the table of gains. */
+function graphs(r: Results, clips: Clip[], v: ClipsView): string {
+  const l = clips.filter(hasGraph).map((c) => ({ c, gain: two(r) ? clipGain(c, "psnr") : NaN })).sort((a, b) => +Number.isNaN(a.gain) - +Number.isNaN(b.gain) || b.gain - a.gain || (a.c.name < b.c.name ? -1 : 1));
+  const about = !l.length ? FEW : `Luma PSNR in dB over the bitrate in kb/s, which is on a logarithmic scale.${two(r) ? " The strip below has how much better B is at each bitrate." : ""} Every graph has scales of its own.`;
+  const legend = two(r) && l.length ? `<div class="legend">${["a", "b"].map((s) => `<span><i class="key ${s}"></i>${s.toUpperCase()}</span>`).join("")}</div>` : "";
+  return `<section class="panel box"><div class="row"><h2>Luma PSNR over bitrate</h2>${legend}</div><p class="note">${about}</p>` +
+    (l.length ? `<div class="tscroll tall graphs">${l.map(({ c, gain }) => `<figure data-clip="${esc(c.name)}"><figcaption title="${esc(c.name)}">${link(c, v)}${Number.isNaN(gain) ? "" : `<small title="Average over the bitrates both reach">${signed(gain, 2)} dB</small>`}</figcaption>${graph(c)}<div class="tip" hidden></div></figure>`).join("")}</div>` : "") + "</section>";
+}
+
 /** What B gains at the same bitrate, for every clip at every rate. */
 function gains(r: Results, clips: Clip[], v: ClipsView): string {
   const lines = clips.map((c) => ({ c, mean: clipGain(c, "psnr"), at: r.rates.map((x) => c.points.filter((p) => p.rate === x).map((p) => gainAt(c, p, "psnr"))[0] ?? NaN) }))
@@ -150,7 +162,7 @@ function gains(r: Results, clips: Clip[], v: ClipsView): string {
   const plain = [text("", heads), ...[...lines.map((l) => ({ name: l.c.name, at: l.at })), { name: total, at: all.at }].map((l) => text(l.name, l.at.map((x) => signed(x, 2).replace("−", "-").replace("–", "-"))))];
   return `<section class="panel box"><h2>Luma PSNR at the same bitrate, dB</h2><p class="note">How much better B is at the bitrate A has at each rate setting, read off the curve through B's encodes. Where that is beyond them, A's curve at B's bitrate is used instead.${lines.some((l) => isMatched(l.c)) ? " ≈ marks clips with a single pair of encodes of about the same size: it is the plain difference between the two." : ""}</p>` +
     `<div class="tscroll tall"><table class="t"><thead><tr><th>Clip</th>${r.rates.map((x) => `<th class="n">${rateLabel(r, x)}</th>`).join("")}<th class="n" title="Over the range of bitrates both reach">Average</th></tr></thead><tbody>` +
-    lines.map((l) => `<tr><td class="name"><a href="#${anchorOf(l.c, l.c.points.some((p) => p.rate === v.rate) ? v.rate : l.c.points[0].rate)}">${esc(l.c.name)}</a> <small>${l.c.width}×${l.c.height}</small></td>${cells(l, isMatched(l.c) ? "≈ " : "")}</tr>`).join("") +
+    lines.map((l) => `<tr><td class="name">${link(l.c, v)} <small>${l.c.width}×${l.c.height}</small></td>${cells(l, isMatched(l.c) ? "≈ " : "")}</tr>`).join("") +
     `<tr class="tot"><td>${total}</td>${cells(all)}</tr></tbody></table></div>` +
     `<details class="blk"><summary><h4>As text</h4></summary><pre>PSNR-Y gain at equal bitrate, dB:\n\n${esc(plain.join("\n"))}</pre></details></section>`;
 }
@@ -212,5 +224,5 @@ export function clipsPage(r: Results, v: ClipsView): string {
     `<p class="note">${lengths.length > 1 ? `${lengths[0]} to ${lengths.at(-1)}` : lengths[0] ?? 0} frames of each at ${r.rates.map((x) => rateLabel(r, x)).join(", ")}.${r.clips.some(isCut) ? ` Some clips are longer${r.configs[0].dir === undefined ? ": <code>--frames 0</code> encodes them whole" : ""}.` : ""}</p>` +
     (r.pending ? `<p class="note"><b>Still measuring ${plural(r.pending, "pair")} of streams.</b> They appear here as they are done.</p>` : "") + "</section>" +
     `<div class="row controls">${controls}</div>` +
-    (rows.length ? tiles(r, clips, rows, at) + (two(r) ? gains(r, clips, v) : "") + `<div class="pair">${where(r, rows, at)}${sizes.length > 1 && !v.size ? bySize(r, rows, at) : ""}</div>` + table(r, rows, v, at) : `<p class="note">There is nothing at ${at} yet.</p>`) + skipped;
+    (rows.length ? tiles(r, clips, rows, at) + graphs(r, clips, v) + (two(r) ? gains(r, clips, v) : "") + `<div class="pair">${where(r, rows, at)}${sizes.length > 1 && !v.size ? bySize(r, rows, at) : ""}</div>` + table(r, rows, v, at) : `<p class="note">There is nothing at ${at} yet.</p>`) + skipped;
 }
