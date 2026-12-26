@@ -2,6 +2,7 @@
 import { compareSignatures, signature } from "../src/diff.ts";
 import type { FrameDiff } from "../src/diff.ts";
 import type { X264Info } from "../src/params.ts";
+import { toMp4 } from "../src/mp4.ts";
 import { COEF_PER_MB, Pic, SyntaxElement } from "../src/pic.ts";
 import { Planes, Reconstructor } from "../src/recon.ts";
 import type { WeightTable } from "../src/slice.ts";
@@ -95,6 +96,7 @@ export interface PixelView {
 }
 export interface SourceIndex {
   count: number;
+  fps: number;
   layout: Layout;
 }
 export type Against = Pick<PixelView, "source" | "mse">;
@@ -132,6 +134,8 @@ export interface Remote {
   size: number;
   /** Where the server sends how each frame compares with it, as reading the whole of it takes long over a network. */
   quality?: string;
+  /** Where the server has it as a video that can be played. */
+  playable?: string;
 }
 
 export interface Ops {
@@ -146,6 +150,8 @@ export interface Ops {
   mb: (id: number, mb: number) => MbView;
   trace: (data: Blob | Uint8Array) => TraceIndex;
   source: (data: Blob | Uint8Array | Remote) => SourceIndex;
+  /** The stream as an MP4 file, to be played by the browser. */
+  playable: (fps: [number, number]) => Uint8Array;
 }
 export type OpName = keyof Ops;
 
@@ -342,6 +348,10 @@ export class Engine {
     return id >= 0 && this.recon.plan(id).length === 1 ? this.recon.picture(id) : null;
   }
 
+  playable(fps: [number, number]): Uint8Array {
+    return toMp4(this.stream, fps);
+  }
+
   mb(id: number, mb: number): MbView {
     const info = this.stream.pics[id], n = info.sps.mbW * info.sps.mbH;
     // Recording a whole expensive frame would take hundreds of megabytes, so do a part at a time.
@@ -392,7 +402,7 @@ export class Engine {
         if (!ok) this.measure(y, token);
       });
     } else this.measure(y, token);
-    return { count: y.count, layout: y.layout };
+    return { count: y.count, fps: y.fps, layout: y.layout };
   }
 
   /** Take what the server measured, a line at a time. False if it cannot. */

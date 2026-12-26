@@ -12,6 +12,7 @@ import { bdRate, Clip, clipBdRate, clipGain, differing, gainAt, groupChange, kbp
 import { Directories, Encoded, pairUp, readName, readRate } from "../src/dirs.ts";
 import { blank } from "../src/measure.ts";
 import { compareSignatures, DIFF_KINDS, signature } from "../src/diff.ts";
+import { toMp4 } from "../src/mp4.ts";
 import { Reconstructor } from "../src/recon.ts";
 import { type PicInfo, Stream } from "../src/stream.ts";
 import { Trace, type TraceFrame } from "../src/trace.ts";
@@ -143,13 +144,13 @@ async function x264(args: string[]) {
   if (!out.success) throw new Error(`x264 ${args.join(" ")}\n${new TextDecoder().decode(out.stderr).trim()}`);
 }
 
-/** MD5 of every frame ffmpeg decodes, in output order. */
-async function ffmpegMd5(file: string, depth: number): Promise<string[]> {
+/** What ffmpeg decodes, in output order: the time stamp of each frame and its MD5. */
+async function ffmpegFrames(file: string, depth: number): Promise<{ pts: number; md5: string }[]> {
   const args = ["-v", "error", "-i", file, "-fps_mode", "passthrough", "-pix_fmt", depth > 8 ? `yuv420p${depth}le` : "yuv420p", "-f", "framemd5", "-"];
   const out = await new Deno.Command(FFMPEG, { args, stdout: "piped", stderr: "piped" }).output();
   if (!out.success) throw new Error(`ffmpeg: ${new TextDecoder().decode(out.stderr).trim()}`);
   const lines = new TextDecoder().decode(out.stdout).split("\n").filter((l) => l && !l.startsWith("#"));
-  return lines.map((l) => l.split(",").pop()!.trim());
+  return lines.map((l) => l.split(",").map((x) => x.trim())).map((x) => ({ pts: Number(x[2]), md5: x[x.length - 1] }));
 }
 
 /** A version of the clip that uses all of 10 bits: blurred, so that the samples fall between the steps of 8. */
@@ -286,8 +287,13 @@ for (const [name, opts, ten] of CASES) {
         for (const d of checkTrace(trace, tf, info, stream)) bad.push(`${clip} frame ${info.id} (${info.type}): ${d}`);
         if (bad.length > 12) break;
       }
-      const want = await ffmpegMd5(`${base}.264`, depth), recon = new Reconstructor(stream);
+      const want = (await ffmpegFrames(`${base}.264`, depth)).map((f) => f.md5), recon = new Reconstructor(stream);
       if (want.length !== stream.pics.length) bad.push(`${clip}: ffmpeg decodes ${want.length} frames, not ${stream.pics.length}`);
+      // The player gets the same pictures, at even distances from 0 on.
+      await Deno.writeFile(`${base}.mp4`, toMp4(stream));
+      const played = await ffmpegFrames(`${base}.mp4`, depth), step = played[1]?.pts || 1;
+      if (played.length !== want.length || played.some((f, i) => f.md5 !== want[i])) bad.push(`${clip}: the MP4 file does not play the same pictures`);
+      else if (played.some((f, i) => f.pts !== i * step)) bad.push(`${clip}: the MP4 file shows them at the wrong time`);
       const wrong: number[] = [];
       for (const info of stream.pics) {
         const s = recon.picture(info.id).cropped(info.sps), got = createHash("md5").update(new Uint8Array(s.buffer, s.byteOffset, s.byteLength)).digest("hex");

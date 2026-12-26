@@ -34,6 +34,12 @@ Everything is decoded in the browser and nothing is uploaded.
 - With two streams, "Differences" dims the blocks that agree, `N` goes to the
   next block that differs, and `X` flips between the two.
 - With a source, a button next to those of the streams shows it, to compare by eye.
+- "Play" shows motion in real time, or slower. The browser's own player does the
+  decoding. The streams and the source run in step and can be swapped for one
+  another on the way. Pausing brings back everything about the frame it stops at.
+  The source is played from a lightly compressed copy that the server makes with
+  ffmpeg, and keeps in `~/.cache/x264-analyser`, up to 4 GB. If the ffmpeg on the
+  path is not the right one, `$FFMPEG` can name another.
 
 Blocks are compared by what was decided, not how it was coded: a reference is
 the frame it shows and not its index, so CABAC and CAVLC streams can be compared.

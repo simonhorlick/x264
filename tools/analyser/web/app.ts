@@ -7,6 +7,7 @@ import { FrameSummary, GROUPS } from "../src/summary.ts";
 import { Client, Closed } from "./client.ts";
 import { clipsPage, ClipsView, firstView, rateSwitch } from "./clips.ts";
 import type { Layout } from "../src/y4m.ts";
+import { Player, Playing } from "./player.ts";
 import { compareSignatures, FrameView, MbView, PixelView, Remote, ScanItem, StreamIndex, SourceIndex } from "./engine.ts";
 import { esc, GROUP_LABELS, int, num, pct, short, signed, TYPE_NAMES } from "./format.ts";
 import { probe } from "./graph.ts";
@@ -49,6 +50,8 @@ const state = {
   view: 0,
   /** Whether the source is on show in its place. */
   original: false,
+  /** Plays the streams that are open, once asked to. */
+  player: null as Player | null,
   pin: -1,
   hover: -1,
   /** Block the inspector stays on when nothing is hovered or pinned. */
@@ -70,6 +73,7 @@ const cam: View = { w: 0, h: 0, dpr: 1, zoom: 1, x: 0, y: 0 };
 const comparing = () => state.sides.length > 1;
 const frames = () => Math.max(0, ...state.sides.map((s) => s.index.pics.length));
 /** The stream whose picture and vectors are on show. */
+const playing = () => !!state.player?.playing;
 const front = () => state.sides[state.view] ?? state.sides[0];
 const target = () => state.hover >= 0 ? state.hover : state.pin >= 0 ? state.pin : state.last;
 const messageOf = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -82,6 +86,8 @@ interface Library {
   sources: string;
   /** Where the server compares streams with their source, empty if it does not. */
   quality: string;
+  /** Where it has sources as videos, likewise. */
+  playable: string;
   view: ClipsView;
   /** The clip whose streams are open, or null for the overview. */
   at: { clip: Clip; rate: number } | null;
@@ -238,6 +244,8 @@ function attach(s: Side, data: Named["data"]) {
 async function addSource({ name, data }: Named) {
   if (!state.sides.length) throw new Error("open a stream first");
   const [index] = await Promise.all(state.sides.map((s) => attach(s, data)));
+  if (state.original) stopPlaying();
+  state.player?.remove(TRACK[2]);
   state.source = { name, data, index };
   reload();
 }
@@ -252,6 +260,8 @@ function remove(what: string) {
 
 /** Start over with the current set of streams. */
 function arrange() {
+  state.player?.close();
+  state.player = null;
   state.sides.forEach((s, i) => s.tag = comparing() ? "AB"[i] : "");
   state.diffs = new Array(frames()).fill(null);
   state.kinds = null;
@@ -297,6 +307,7 @@ function scanned(s: Side, items: ScanItem[]) {
 function go(f: number) {
   if (!frames()) return;
   state.frame = Math.max(0, Math.min(frames() - 1, f));
+  if (playing()) return void state.player!.play(state.frame);
   follow();
   renderNav();
   redraw("timeline");
@@ -315,7 +326,7 @@ async function show() {
   if (busy) return;
   busy = true;
   try {
-    while (state.sides.length && state.shown !== state.frame) {
+    while (state.sides.length && state.shown !== state.frame && !playing()) {
       const f = state.frame, gen = state.generation, sides = [...state.sides];
       const ids = sides.map((s) => s.index.order[f]);
       let views: (FrameView | null)[];
@@ -352,6 +363,90 @@ async function show() {
   } finally {
     busy = false;
   }
+}
+
+// ---------- playing ----------
+
+const TRACK = ["A", "B", "source"];
+/** The track that goes with what is on show. */
+const onShow = () => state.original ? TRACK[2] : TRACK[Math.min(state.view, state.sides.length - 1)];
+
+const FASTEST = 300;
+/** Frames per second to play at. Streams made from other containers may have the clock of those in its place. */
+function frameRate(): [number, number] {
+  const [n, d] = state.sides[0].index.fps ?? [0, 1], source = state.source?.index.fps;
+  return n > 0 && n / d <= FASTEST ? [n, d] : source ? [Math.round(source * 1000), 1000] : [25, 1];
+}
+let fps: [number, number] = [25, 1];
+
+async function play() {
+  if (playing()) return stopPlaying();
+  if (!state.sides.length) return;
+  try {
+    if (!("requestVideoFrameCallback" in HTMLVideoElement.prototype)) throw new Error("this browser is too old to play streams here");
+    if (!state.player) fps = frameRate();
+    const p = state.player ??= new Player(fps[0] / fps[1], frames(), played, (why) => {
+      complain(new Error(why));
+      stopPlaying();
+    }, (from, to) => state.frame === from && go(to));
+    p.speed = +select("speed").value;
+    await Promise.all(state.sides.map((s, i) => p.add(TRACK[i], async () => new Blob([await s.client.call("playable", fps) as BlobPart], { type: "video/mp4" }))));
+    if (state.original) await addSourceTrack(p);
+    // Something else was opened, or it was asked for twice.
+    if (p !== state.player || playing()) return;
+    p.show(onShow());
+    p.play(state.frame);
+    renderControls();
+  } catch (e) {
+    complain(e);
+  }
+}
+
+/** Have the server make something of the source that can be played, as it is far too large as it is. */
+async function addSourceTrack(p: Player) {
+  const data = state.source?.data;
+  if (p.has("source") || !data) return;
+  if (data instanceof Blob || !data.playable) throw new Error("only a source on a server can be played");
+  $("note").textContent = "Preparing the source for playing…";
+  try {
+    await p.add("source", async () => {
+      const r = await fetch(`${data.playable}?frames=${frames()}`);
+      if (!r.ok) throw new Error(`the server cannot make a video of the source: ${await r.text()}`);
+      return r.blob();
+    });
+  } finally {
+    $("note").textContent = "";
+  }
+}
+
+let drawn = 0;
+const TIMELINE_MS = 120;
+function played(p: Playing) {
+  state.frame = p.frame;
+  renderPlayed(p);
+  // The timeline has a bar for every frame, which takes too long to do each time.
+  if (performance.now() - drawn < TIMELINE_MS) return;
+  drawn = performance.now();
+  follow();
+  renderNav();
+  redraw("timeline");
+}
+
+/** Draw what is being played, without anything on top, as there is no time to look at every block. */
+function renderPlayed({ video, key }: Playing) {
+  const s = state.sides[0], cv = $<HTMLCanvasElement>("cv"), g = cv.getContext("2d")!, z = cam.zoom * cam.dpr, [l, , t] = s.index.crop.map((c) => c * 2);
+  size(cv, cam.w, cam.h, cam.dpr);
+  g.clearRect(0, 0, cv.width, cv.height);
+  g.imageSmoothingEnabled = cam.zoom < 2;
+  g.drawImage(video, (l - cam.x) * z, (t - cam.y) * z, s.index.width * z, s.index.height * z);
+  $("scale").textContent = key === "source" ? "The source, lightly compressed for playing." : "";
+}
+
+/** Stop playing, and show all there is to know about the frame it stopped at. */
+function stopPlaying() {
+  if (!playing()) return;
+  go(state.player!.pause());
+  renderControls();
 }
 
 function picture(s: Side, p: PixelView) {
@@ -647,7 +742,9 @@ function heat() {
 const checked = (id: string) => input(id).checked;
 
 function renderPicture() {
-  const s = front(), cv = $<HTMLCanvasElement>("cv");
+  const s = front(), cv = $<HTMLCanvasElement>("cv"), still = state.player?.still;
+  // What was played stays until the frame it stopped at is there.
+  if (still && (playing() || still.frame === state.frame && still.key === onShow() && (state.shown !== state.frame || !s?.pixels || state.original && !s.pixels.source))) return renderPlayed(still);
   size(cv, cam.w, cam.h, cam.dpr);
   const g = cv.getContext("2d")!;
   if (!s?.view) {
@@ -899,10 +996,11 @@ async function navigate() {
   await get(encodes.length > 1 ? "the streams" : "the stream", encodes.map((e) => file(e.stream)), named);
   if (!state.sides.length) return;
   await get("the trace", encodes.flatMap((e) => e.trace ? [file(e.trace)] : []));
+  const playable = l.playable && new URL(l.playable + encodeURIComponent(clip.name), location.href).href;
   const quality = l.quality && new URL(`${l.quality}${encodeURIComponent(clip.name)}/`, location.href).href;
   const source = async (c: Carried, signal: AbortSignal) => {
     const f = await left(c, signal);
-    return f.data instanceof Blob ? f : { ...f, data: { ...f.data, quality } };
+    return f.data instanceof Blob ? f : { ...f, data: { ...f.data, quality, playable } };
   };
   if (clip.source && l.sources) await get("the source", [{ name: clip.name, url: l.sources + encodeURIComponent(clip.name) }], source);
 }
@@ -933,7 +1031,7 @@ async function openLibrary(c: NonNullable<typeof carried.CLIPS>) {
       const why = results.skipped.slice(0, 5).map((s) => `${s.name} ${s.reason}`).join("; ");
       throw new Error(results.configs[0].dir === undefined ? "the results have no clips yet; reload once one is finished" : `no two streams could be compared${why && `: ${why}`}`);
     }
-    library = { results, files: c.files, sources: c.sources ?? "", quality: c.quality ?? "", view: firstView(results), at: null, scroll: [0, 0] };
+    library = { results, files: c.files, sources: c.sources ?? "", quality: c.quality ?? "", playable: c.playable ?? "", view: firstView(results), at: null, scroll: [0, 0] };
   } catch (e) {
     return say(messageOf(e), true);
   }
@@ -974,7 +1072,8 @@ function renderControls() {
   $("view-0").textContent = comparing() ? "A" : "Stream";
   $("view-1").hidden = $("ov-diff-l").hidden = !comparing();
   $("view-2").hidden = !state.source;
-  for (const id of ["ov-part", "ov-type", "ov-mv", "ov-diff", "base", "layer"]) ($(id) as HTMLInputElement | HTMLSelectElement).disabled = state.original;
+  for (const id of ["ov-part", "ov-type", "ov-mv", "ov-diff", "base", "layer"]) ($(id) as HTMLInputElement | HTMLSelectElement).disabled = state.original || playing();
+  $("play").textContent = playing() ? "Pause" : "Play";
   const chip = (tag: string, text: string) => `<span class="chip">${tag ? `<b>${tag}</b>` : ""}<span>${text}</span><button type="button" data-remove="${tag || "A"}" aria-label="Close ${esc(text)}">×</button></span>`;
   $("files").innerHTML = state.sides.map((s) => chip(s.tag, esc(s.name) + (s.traceName ? ` <small>+ ${esc(s.traceName)}</small>` : ""))).join("") +
     (state.source ? `<span class="chip"><span>source: ${esc(state.source.name)}</span></span>` : "");
@@ -990,11 +1089,19 @@ function renderControls() {
   renderNav();
 }
 
+let asked = 0;
 /** Show A, B or, as the third, the source. The panel stays with the stream shown last. */
 function setView(v: number) {
   if (v === 1 && !comparing() || v === 2 && !state.source) return;
+  const p = state.player;
+  asked = v;
+  if (v === 2 && playing() && !p!.has("source")) {
+    // It may take a while, and something else be wanted by then.
+    return void addSourceTrack(p!).then(() => p === state.player && playing() && p!.has("source") && asked === 2 && setView(2)).catch(complain);
+  }
   state.original = v === 2;
   if (v < 2) state.view = v;
+  if (p?.playing) p.show(onShow());
   renderControls();
   redraw("picture", "panel");
 }
@@ -1031,6 +1138,10 @@ function connect() {
   click("prev", () => step(-1)), click("next", () => step(1));
   input("frame-no").addEventListener("change", () => go(Math.round(+input("frame-no").value) || 0));
   [0, 1, 2].forEach((v) => click(`view-${v}`, () => setView(v)));
+  click("play", play);
+  $("speed").addEventListener("change", () => {
+    if (state.player) state.player.speed = +select("speed").value;
+  });
   const toggle = (id: string, f: () => void) => click(id, () => (f(), renderControls(), follow(), redraw("timeline")));
   toggle("scale-bits", () => state.share = false), toggle("scale-share", () => state.share = true);
   toggle("order-shown", () => state.coded = false), toggle("order-coded", () => state.coded = true);
@@ -1125,7 +1236,8 @@ function key(e: KeyboardEvent) {
     const { mbW, mbH } = state.sides[0].index, [dx, dy] = arrows[e.key], from = Math.max(0, target());
     const x = Math.max(0, Math.min(mbW - 1, from % mbW + dx)), y = Math.max(0, Math.min(mbH - 1, Math.floor(from / mbW) + dy));
     pin(y * mbW + x);
-  } else if (e.key === "ArrowLeft") step(-1);
+  } else if (e.key === " " && t.tagName !== "BUTTON" && t.tagName !== "INPUT") play();
+  else if (e.key === "ArrowLeft") step(-1);
   else if (e.key === "ArrowRight") step(1);
   else if (e.key === "Home") step(-Infinity);
   else if (e.key === "End") step(Infinity);
@@ -1144,7 +1256,7 @@ function key(e: KeyboardEvent) {
 
 /** A file the page brings along: fetched from the server that sent it, or gzipped and in base64 inside it. */
 type Carried = { name: string; url: string } | { name: string; gz: string };
-const carried = globalThis as { PRELOAD?: Carried[]; EXAMPLE?: Carried[]; CLIPS?: { results: string; files: string; sources?: string; quality?: string } };
+const carried = globalThis as { PRELOAD?: Carried[]; EXAMPLE?: Carried[]; CLIPS?: { results: string; files: string; sources?: string; quality?: string; playable?: string } };
 
 /** Unpacks into many blobs, as the trace of a long clip is more than a page may hold in one piece. */
 async function unzipped(b: Blob): Promise<Blob> {

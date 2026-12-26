@@ -23,6 +23,9 @@ for (let i = 0; i < Deno.args.length; i++) {
 }
 for (const f of [...files, ...sources]) await Deno.stat(f).catch(() => (console.error(`${f} cannot be read`), Deno.exit(1)));
 
+/** Where measurements and videos are kept. */
+const CACHE = join(Deno.env.get("XDG_CACHE_HOME") ?? join(Deno.env.get("HOME") ?? ".", ".cache"), "x264-analyser");
+
 /** A file to serve, up to `bytes` if given. */
 interface Served {
   path: string;
@@ -32,12 +35,11 @@ let globals: Record<string, unknown> = {}, find: (path: string) => Promise<Serve
 
 const directories = files.filter((f) => Deno.statSync(f).isDirectory).length;
 if (directories === 2 && files.length === 2) {
-  const cache = join(Deno.env.get("XDG_CACHE_HOME") ?? join(Deno.env.get("HOME") ?? ".", ".cache"), "x264-analyser");
-  const dirs = new Directories(files[0], files[1], { sources: sources.length ? sources : [CLIPS], cache, jobs });
+  const dirs = new Directories(files[0], files[1], { sources: sources.length ? sources : [CLIPS], cache: CACHE, jobs });
   // Start measuring now, not when somebody looks.
   const { pending, clips, skipped } = await dirs.results();
   console.log(`${clips.length} clips measured before, ${pending} pairs of streams to measure, ${skipped.length} files left out`);
-  globals = { CLIPS: { results: "clips/results.json", files: "clips/", sources: "source/", quality: "quality/" } };
+  globals = { CLIPS: { results: "clips/results.json", files: "clips/", sources: "source/", quality: "quality/", playable: "playable/" } };
   find = async (path) => {
     const name = path.slice(path.indexOf("/") + 1);
     if (path === "clips/results.json") return { text: JSON.stringify(await dirs.results()) };
@@ -53,7 +55,7 @@ if (directories === 2 && files.length === 2) {
   // Read each time, as a run may still be adding clips.
   const read = async (): Promise<Results> => JSON.parse(await Deno.readTextFile(results));
   await read().catch(() => (console.error(`${files[0]} has no results.json; "deno task clips" writes one. To compare streams made otherwise, give two directories`), Deno.exit(1)));
-  globals = { CLIPS: { results: "clips/results.json", files: "clips/", sources: "source/", quality: "quality/" } };
+  globals = { CLIPS: { results: "clips/results.json", files: "clips/", sources: "source/", quality: "quality/", playable: "playable/" } };
   // Only what the results name is served.
   find = async (path) => {
     if (path === "clips/results.json") return { path: results };
@@ -133,12 +135,66 @@ function first(n: number): TransformStream<Uint8Array, Uint8Array> {
   });
 }
 
+const videos = new Map<string, Promise<string>>();
+/** Room for videos of sources. The ones made first go first. */
+const VIDEO_BYTES = 4e9;
+async function tidy(keep: string) {
+  const all: { path: string; size: number; at: number }[] = [];
+  for await (const e of Deno.readDir(CACHE)) {
+    if (!e.name.endsWith(".mp4") || e.name.endsWith(".new.mp4")) continue;
+    const path = join(CACHE, e.name), s = await Deno.stat(path).catch(() => null);
+    if (s && path !== keep) all.push({ path, size: s.size, at: s.mtime?.getTime() ?? 0 });
+  }
+  let room = VIDEO_BYTES;
+  for (const v of all.sort((x, y) => y.at - x.at)) if ((room -= v.size) < 0) await Deno.remove(v.path).catch(() => {});
+}
+
+/** The first `frames` frames of a source as a video that looks like it but is small enough to play over a network. Made once and kept. */
+async function playable(clip: string, frames: number): Promise<Response | null> {
+  const y = await find(`source/${clip}`);
+  if (!y || "text" in y || !(frames > 0)) return null;
+  const { size, mtime } = await Deno.stat(y.path), key = `${y.path} ${size} ${mtime?.getTime()} ${frames}`;
+  const make = async () => {
+    const name = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    // Another server may be making the same one.
+    const to = join(CACHE, `${name}.mp4`), half = `${to}.${crypto.randomUUID()}.new.mp4`;
+    if (await Deno.stat(to).catch(() => null)) return to;
+    await Deno.mkdir(CACHE, { recursive: true });
+    using f = await Deno.open(y.path);
+    const head = new Uint8Array(256), hd = Number(/ H(\d+)/.exec(new TextDecoder().decode(head.subarray(0, await f.read(head) ?? 0)))?.[1]) > 704;
+    // Colours are tagged the way the page converts those of the streams.
+    const r = await new Deno.Command(Deno.env.get("FFMPEG") ?? "ffmpeg", {
+      args: ["-v", "error", "-y", "-i", y.path, "-frames:v", String(frames), "-an", "-c:v", "libx264", "-preset", "superfast", "-crf", "10", "-g", "50", "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", hd ? "bt709" : "smpte170m", "-color_range", "tv", "-movflags", "+faststart", half],
+      stdin: "null", stdout: "null", stderr: "piped",
+    }).output();
+    try {
+      if (!r.success) throw new Error(new TextDecoder().decode(r.stderr).trim().split("\n").pop() || "ffmpeg failed");
+      await Deno.rename(half, to);
+    } finally {
+      await Deno.remove(half).catch(() => {});
+    }
+    await tidy(to);
+    return to;
+  };
+  // Only what is being made is shared: a finished one is found by its name, unless it had to go.
+  if (!videos.has(key)) videos.set(key, make().finally(() => videos.delete(key)));
+  return new Response((await Deno.open(await videos.get(key)!)).readable, { headers: { "content-type": "video/mp4", "cache-control": "no-store" } });
+}
+
 const page = await buildPage(globals);
 Deno.serve({ port, hostname, onListen: (a) => console.log(`http://${hostname}:${a.port}/`) }, async (req) => {
   const path = decodeURIComponent(new URL(req.url).pathname.slice(1));
   if (!path) return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
   const q = /^quality\/([^/]+)\/(.+)$/.exec(path);
   if (q) return await quality(q[1], q[2]).catch((e) => (console.error(`${path}: ${e.message}`), null)) ?? new Response("Not found", { status: 404 });
+  if (path.startsWith("playable/")) {
+    const frames = Number(new URL(req.url).searchParams.get("frames"));
+    return await playable(path.slice(9), frames).catch((e) => {
+      console.error(`${path}: ${e.message}`);
+      return new Response(e.message, { status: 500 });
+    }) ?? new Response("no such source", { status: 404 });
+  }
   const s = await find(path).catch((e) => (console.error(`${path}: ${e.message}`), null));
   if (s && "text" in s) return new Response(s.text, { headers: { "content-type": "application/json", "cache-control": "no-store" } });
   const f = s && await Deno.open(s.path).catch(() => null);
