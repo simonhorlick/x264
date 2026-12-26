@@ -88,10 +88,12 @@ export interface PixelView {
   out: Planes;
   pred: Planes | null;
   pre: Planes | null;
+  /** These two come later, see `against`. */
   source: Planes | null;
   /** Mean squared luma error per macroblock against the source, in steps of 8 bits. */
   mse: Float32Array | null;
 }
+export type Against = Pick<PixelView, "source" | "mse">;
 
 export interface MbView {
   id: number;
@@ -124,6 +126,8 @@ export interface Remote {
   /** Absolute, as a worker made from a blob has no address of its own. */
   url: string;
   size: number;
+  /** Where the server sends how each frame compares with it, as reading the whole of it takes long over a network. */
+  quality?: string;
 }
 
 export interface Ops {
@@ -132,6 +136,8 @@ export interface Ops {
   frame: (id: number, withSignature: boolean) => FrameView;
   /** Null when a later call made this one pointless. */
   pixels: (id: number) => PixelView | null;
+  /** The source of the picture asked for last, which may take a while to get here. Null if there is none, or another picture is wanted by now. */
+  against: (id: number) => Against | null;
   reference: (id: number) => Planes | null;
   mb: (id: number, mb: number) => MbView;
   trace: (data: Blob | Uint8Array) => TraceIndex;
@@ -196,6 +202,11 @@ export class Engine {
   private scanToken = 0;
   private qualityToken = 0;
   private pixelToken = 0;
+  /** Settled when nobody is waiting for a picture. */
+  private showing: Promise<unknown> = Promise.resolve();
+  private wanted = -1;
+  /** The source, if it is on a server. */
+  private remote: Remote | null = null;
   private scanning: Promise<void> = Promise.resolve();
   /** Syntax elements and coefficients of the blocks last looked at. */
   private detail: { id: number; chunk: number; elements: Map<number, SyntaxElement[]>; coef: Int16Array | Int32Array } | null = null;
@@ -236,13 +247,35 @@ export class Engine {
       if (performance.now() - t0 > BATCH_MS) {
         this.emit("scan", batch);
         batch = [];
-        await breathe();
+        await this.idle();
         if (token !== this.scanToken) return;
         t0 = performance.now();
       }
     }
     if (batch.length) this.emit("scan", batch);
     this.emit("scanned", null);
+    if (!this.y4m || this.remote?.quality) this.warm(token);
+  }
+
+  /** Let queued messages in, and whoever waits for a picture go first. */
+  private async idle() {
+    await breathe();
+    for (let s; s !== this.showing;) await (s = this.showing);
+  }
+
+  /** Reconstruct pictures that others refer to while there is nothing else to do, so that going to any frame is quick. */
+  private async warm(token: number) {
+    let room = this.recon.room >> 1;
+    for (const p of this.stream.pics) {
+      if (!p.ref) continue;
+      await this.idle();
+      if (token !== this.scanToken || !room--) return;
+      try {
+        this.recon.picture(p.id);
+      } catch {
+        return;
+      }
+    }
   }
 
   private parse(id: number, withSignature: boolean) {
@@ -270,7 +303,14 @@ export class Engine {
     };
   }
 
-  async pixels(id: number): Promise<PixelView | null> {
+  pixels(id: number): Promise<PixelView | null> {
+    this.wanted = id;
+    const p = this.show(id);
+    this.showing = p.catch(() => {});
+    return p;
+  }
+
+  private async show(id: number): Promise<PixelView | null> {
     const token = ++this.pixelToken, chain = this.recon.plan(id);
     let t0 = performance.now();
     for (let i = 0; i < chain.length - 1; i++) {
@@ -282,9 +322,22 @@ export class Engine {
         t0 = performance.now();
       }
     }
-    const r = this.recon.detail(id), source = this.y4m?.frame(this.displayOf(id), r.out.depth) ?? null, scale = errorScale(r.out.depth) / 256;
-    const mse = source && Float32Array.from({ length: source.w * source.h >> 8 }, (_, mb) => mbSsd(r.out, source, mb)[0] * scale);
-    return { id, ...r, source, mse };
+    return { id, ...this.recon.detail(id), source: null, mse: null };
+  }
+
+  async against(id: number): Promise<Against | null> {
+    await this.showing;
+    const y = this.y4m, display = this.displayOf(id), depth = this.stream.sps!.bitDepth;
+    if (!y || id !== this.wanted || display >= y.count) return null;
+    let bytes: Uint8Array | undefined;
+    if (this.remote) {
+      const [from, n] = y.span(display), r = await fetch(this.remote.url, { headers: { range: `bytes=${from}-${from + n - 1}` } });
+      bytes = new Uint8Array(await r.arrayBuffer());
+      if (r.status !== 206 || bytes.length !== n) throw new Error("the server no longer sends the source");
+      if (id !== this.wanted || y !== this.y4m) return null;
+    }
+    const source = y.frame(display, depth, bytes)!, out = this.recon.picture(id), scale = errorScale(depth) / 256;
+    return { source, mse: Float32Array.from({ length: source.w * source.h >> 8 }, (_, mb) => mbSsd(out, source, mb)[0] * scale) };
   }
 
   /** A decoded picture alone, for showing what a vector points at. Null if it is not ready. */
@@ -335,8 +388,29 @@ export class Engine {
       throw new Error(`the source is ${y.width}x${y.height}, the stream ${sps.width}x${sps.height}`);
     }
     this.y4m = y;
-    this.measure(y, ++this.qualityToken);
+    this.remote = "url" in data ? data : null;
+    const token = ++this.qualityToken, from = this.remote?.quality;
+    if (from) {
+      this.receive(from, token).then((ok) => {
+        if (!ok) this.measure(y, token);
+      });
+    } else this.measure(y, token);
     return { count: y.count };
+  }
+
+  /** Take what the server measured, a line at a time. False if it cannot. */
+  private async receive(url: string, token: number): Promise<boolean> {
+    const r = await fetch(url).catch(() => null), lines = r?.ok && r.body?.pipeThrough(new TextDecoderStream()).getReader();
+    if (!lines) return false;
+    for (let rest = "";;) {
+      // If the connection breaks, what is missing stays unknown.
+      const { done, value } = await lines.read().catch(() => ({ done: true, value: undefined }));
+      if (token !== this.qualityToken) return lines.cancel(), true;
+      if (done) return true;
+      const l = (rest + value).split("\n");
+      rest = l.pop()!;
+      for (const x of l) this.emit("quality", (JSON.parse(x) as [number, number | null, number | null][]).map(([id, a, b]) => ({ id, luma: a ?? Infinity, chroma: b ?? Infinity })));
+    }
   }
 
   /** Compare every frame with the source, once the scan is out of the way. */
@@ -344,7 +418,7 @@ export class Engine {
     await this.scanning;
     const sps = this.stream.sps!, n = sps.width * sps.height;
     for (const p of this.stream.pics) {
-      await breathe();
+      await this.idle();
       if (token !== this.qualityToken) return;
       try {
         const src = y.frame(p.display, sps.bitDepth);

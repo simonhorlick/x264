@@ -120,6 +120,9 @@ streams and a minute or two for 100 frames at 4K. It goes on in the background w
 is done only once: the figures are kept in `~/.cache/x264-analyser`. The directories are looked at again whenever the page is loaded, so they
 can still be filled. Nothing is written to them. `--jobs` sets how many pairs are measured at a time.
 
+With results or directories open, the server also compares each frame of an open clip with its source and sends only
+the figures, so that the source need not go over the network. The page fetches single frames of it, for those looked at.
+
 The page is served to this machine only. For others, name the address to listen at with `--host`.
 
 ## Command line

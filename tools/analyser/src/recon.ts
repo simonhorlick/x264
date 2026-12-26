@@ -845,6 +845,11 @@ export class Reconstructor {
     this.limit = Math.max(20, Math.floor(budgetBytes / frame));
   }
 
+  /** How many pictures are kept. */
+  get room(): number {
+    return this.limit;
+  }
+
   /** Pictures that must be reconstructed before `id` can be shown, in coding order, ending with `id`. */
   plan(id: number): number[] {
     const need = new Set<number>([id]), todo = [id];

@@ -66,15 +66,20 @@ export class Y4m {
     return this.head + Math.min(frames, this.count) * this.stride;
   }
 
+  /** Where the samples of a frame are in the file: offset and length. */
+  span(i: number): [number, number] {
+    return [this.start + i * this.stride, this.stride - this.start + this.head];
+  }
+
   /**
    * A frame as x264 encodes it at `depth` bits: converted to them, and padded to whole macroblocks by
-   * repeating its last row and column.
+   * repeating its last row and column. `bytes` are its samples, if they were read already.
    */
-  frame(i: number, depth: number): Planes | null {
+  frame(i: number, depth: number, bytes?: Uint8Array): Planes | null {
     if (i < 0 || i >= this.count) return null;
     const p = new Planes((this.width + 15) & ~15, (this.height + 15) & ~15, depth);
     const cw = (this.width + 1) >> 1, ch = (this.height + 1) >> 1;
-    const raw = this.src.read(this.start + i * this.stride, this.stride - this.start + this.head);
+    const raw = bytes ?? this.src.read(...this.span(i));
     // Words must be aligned, which the copy is.
     const data = this.depth > 8 ? new Uint16Array(raw.slice().buffer) : raw;
     let o = 0;

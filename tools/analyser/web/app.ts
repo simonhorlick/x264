@@ -25,6 +25,7 @@ interface Side extends PanelSide {
   /** Pixels that arrived before the frame they belong to was put on show. */
   early: PixelView | null;
   detail: MbView | null;
+  from?: string;
   /** Pictures vectors point at, most recently used last; null while on the way. */
   refs: Map<number, Planes | null>;
   /** Rendered base pictures of the current frame. */
@@ -76,6 +77,8 @@ interface Library {
   /** What the paths in the results and the names of the clips are appended to. */
   files: string;
   sources: string;
+  /** Where the server compares streams with their source, empty if it does not. */
+  quality: string;
   view: ClipsView;
   /** The clip whose streams are open, or null for the overview. */
   at: { clip: Clip; rate: number } | null;
@@ -125,6 +128,8 @@ function readTheme() {
 interface Named<D = Blob | Remote> {
   name: string;
   data: D;
+  /** What the server calls it, for a stream that has its quality measured there. */
+  from?: string;
 }
 const isLocal = (f: Named): f is Named<Blob> => f.data instanceof Blob;
 
@@ -168,7 +173,7 @@ async function take(files: Named[]): Promise<string[]> {
   return problems;
 }
 
-async function addStream({ name, data }: Named<Blob>) {
+async function addStream({ name, data, from }: Named<Blob>) {
   const client = new Client(), { signal } = trip;
   let index: StreamIndex;
   try {
@@ -183,7 +188,7 @@ async function addStream({ name, data }: Named<Blob>) {
   }
   const n = index.pics.length, none = () => new Array(n).fill(null);
   const s: Side = {
-    tag: "", name, index, client, summaries: none(), sigs: none(), errors: none(), traceName: null, trace: null,
+    tag: "", name, from, index, client, summaries: none(), sigs: none(), errors: none(), traceName: null, trace: null,
     psnrY: new Float32Array(n).fill(NaN), psnrC: new Float32Array(n).fill(NaN), view: null, pixels: null, early: null, detail: null,
     refs: new Map(), bases: new Map(),
   };
@@ -222,7 +227,8 @@ async function addTrace({ name, data }: Named<Blob>) {
 /** Have a stream measured against a source, forgetting what came of another. */
 function attach(s: Side, data: Named["data"]) {
   s.psnrY.fill(NaN), s.psnrC.fill(NaN);
-  return s.client.call("source", data);
+  if (data instanceof Blob) return s.client.call("source", data);
+  return s.client.call("source", { ...data, quality: data.quality && s.from ? data.quality + encodeURIComponent(s.from) : undefined });
 }
 
 async function addSource({ name, data }: Named) {
@@ -318,7 +324,11 @@ async function show() {
       }
       if (gen !== state.generation) continue;
       let problem = "";
-      const pixels = sides.map((s, i) => ids[i] === undefined ? null : s.client.call("pixels", ids[i]).then((p) => p && picture(s, p), (e) => {
+      const pixels = sides.map((s, i) => ids[i] === undefined ? null : s.client.call("pixels", ids[i]).then((p) => {
+        if (!p) return;
+        picture(s, p);
+        compare(s, p).catch(complain);
+      }, (e) => {
         if (gen === state.generation && state.frame === f) $("note").textContent = problem = messageOf(e);
       }));
       await Promise.race([Promise.all(pixels), new Promise((r) => setTimeout(r, PATIENCE_MS))]);
@@ -350,6 +360,16 @@ function picture(s: Side, p: PixelView) {
   s.pixels = p;
   s.bases.clear();
   $("note").textContent = "";
+  redraw("picture", "panel");
+}
+
+/** Add the source to a picture. Nobody has to wait for it to see the picture. */
+async function compare(s: Side, p: PixelView) {
+  const x = state.source && await s.client.call("against", p.id);
+  if (!x) return;
+  Object.assign(p, x);
+  if (s.pixels !== p) return;
+  s.bases.clear();
   redraw("picture", "panel");
 }
 
@@ -841,10 +861,16 @@ async function navigate() {
     if (!signal.aborted) say(problems.join(" "), problems.length > 0);
   };
   // The large ones last, as there is something to see before they are here.
-  await get(encodes.length > 1 ? "the streams" : "the stream", encodes.map((e) => file(e.stream)));
+  const named = async (c: Carried, signal: AbortSignal) => ({ ...await fetched(c, signal), from: encodes.find((e) => file(e.stream).url === (c as { url: string }).url)?.stream });
+  await get(encodes.length > 1 ? "the streams" : "the stream", encodes.map((e) => file(e.stream)), named);
   if (!state.sides.length) return;
   await get("the trace", encodes.flatMap((e) => e.trace ? [file(e.trace)] : []));
-  if (clip.source && l.sources) await get("the source", [{ name: clip.name, url: l.sources + encodeURIComponent(clip.name) }], left);
+  const quality = l.quality && new URL(`${l.quality}${encodeURIComponent(clip.name)}/`, location.href).href;
+  const source = async (c: Carried, signal: AbortSignal) => {
+    const f = await left(c, signal);
+    return f.data instanceof Blob ? f : { ...f, data: { ...f.data, quality } };
+  };
+  if (clip.source && l.sources) await get("the source", [{ name: clip.name, url: l.sources + encodeURIComponent(clip.name) }], source);
 }
 
 const POLL_MS = 2000;
@@ -873,7 +899,7 @@ async function openLibrary(c: NonNullable<typeof carried.CLIPS>) {
       const why = results.skipped.slice(0, 5).map((s) => `${s.name} ${s.reason}`).join("; ");
       throw new Error(results.configs[0].dir === undefined ? "the results have no clips yet; reload once one is finished" : `no two streams could be compared${why && `: ${why}`}`);
     }
-    library = { results, files: c.files, sources: c.sources ?? "", view: firstView(results), at: null, scroll: [0, 0] };
+    library = { results, files: c.files, sources: c.sources ?? "", quality: c.quality ?? "", view: firstView(results), at: null, scroll: [0, 0] };
   } catch (e) {
     return say(messageOf(e), true);
   }
@@ -1077,7 +1103,7 @@ function key(e: KeyboardEvent) {
 
 /** A file the page brings along: fetched from the server that sent it, or gzipped and in base64 inside it. */
 type Carried = { name: string; url: string } | { name: string; gz: string };
-const carried = globalThis as { PRELOAD?: Carried[]; EXAMPLE?: Carried[]; CLIPS?: { results: string; files: string; sources?: string } };
+const carried = globalThis as { PRELOAD?: Carried[]; EXAMPLE?: Carried[]; CLIPS?: { results: string; files: string; sources?: string; quality?: string } };
 
 /** Unpacks into many blobs, as the trace of a long clip is more than a page may hold in one piece. */
 async function unzipped(b: Blob): Promise<Blob> {
