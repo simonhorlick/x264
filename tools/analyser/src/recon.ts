@@ -135,11 +135,14 @@ class PictureRecon {
   private readonly grey: number;
   private readonly clip: Uint16Array;
   private mb = 0;
+  /** Set for macroblocks with one vector per list, which have no edges inside unless there are coefficients. */
+  private readonly uniform: Uint8Array;
 
   constructor(private readonly pic: Pic, private readonly dec: Decoded, private readonly out: Planes, stream: Stream,
     refOf: (id: number) => Planes | null, keepPred: boolean) {
     this.W = pic.mbW;
     this.S = pic.mbW * 16;
+    this.uniform = new Uint8Array(pic.n);
     this.pred = keepPred ? new Planes(out.w, out.h, out.depth) : null;
     this.tmp = newSamples(24 * 24, out.depth);
     this.a = newSamples(256, out.depth), this.b = newSamples(256, out.depth), this.aux = newSamples(256, out.depth);
@@ -396,7 +399,10 @@ class PictureRecon {
       const v = ref[r + l * 4];
       whole = ref[r + l * 4 + 1] === v && ref[r + l * 4 + 2] === v && ref[r + l * 4 + 3] === v && (v < 0 || same(l, 0, 0, 4));
     }
-    if (whole) return this.block(0, 0, 4);
+    if (whole) {
+      this.uniform[mb] = 1;
+      return this.block(0, 0, 4);
+    }
     for (let b8 = 0; b8 < 4; b8++) {
       const x = (b8 & 1) * 2, y = b8 & 2;
       if ((ref[r + b8] < 0 || same(0, x, y, 2)) && (ref[r + 4 + b8] < 0 || same(1, x, y, 2))) this.block(x, y, 2);
@@ -406,49 +412,47 @@ class PictureRecon {
 
   /** Predict an n x n square of 4x4 blocks that share references and vectors. */
   private block(bx: number, by: number, n: number) {
-    const { pic, mb, W, S } = this, st = this.slice();
+    const { pic, mb, W, S, a, b } = this, st = this.slice();
     const b8 = (by >> 1) * 2 + (bx >> 1), r0 = pic.ref[mb * 8 + b8], r1 = pic.ref[mb * 8 + 4 + b8];
     const px = (mb % W) * 16 + bx * 4, py = ((mb / W) | 0) * 16 + by * 4;
-    const m0 = mb * 64 + (by * 4 + bx) * 2, mv = pic.mv, w = st.hdr.weights, max = this.max;
+    const m0 = mb * 64 + (by * 4 + bx) * 2, w = st.hdr.weights, max = this.max;
     // Weighting offsets are coded in units of 8 bits.
     const up = this.out.depth - 8;
     const f0 = r0 >= 0 ? st.refs[0][r0] : null, f1 = r1 >= 0 ? st.refs[1][r1] : null;
     for (let p = 0; p < 3; p++) {
       const c = p > 0, size = c ? n * 2 : n * 4, stride = c ? S / 2 : S, x = c ? px >> 1 : px, y = c ? py >> 1 : py;
-      const h = c ? this.out.h / 2 : this.out.h;
-      const get = (f: Planes | null, m: number, dst: Samples) => {
-        if (!f) return void dst.fill(this.grey);
-        const s = p === 0 ? f.y : p === 1 ? f.u : f.v;
-        if (c) this.chroma(s, stride, h, x, y, mv[m], mv[m + 1], size, dst);
-        else this.luma(s, stride, h, x, y, mv[m], mv[m + 1], size, dst);
-      };
-      const dst = p === 0 ? this.out.y : p === 1 ? this.out.u : this.out.v, o = y * stride + x, len = size * size;
+      const dst = p === 0 ? this.out.y : p === 1 ? this.out.u : this.out.v, o = y * stride + x;
       const denom = w ? (c ? w.chromaDenom : w.lumaDenom) : 0;
       if (r0 >= 0 && r1 >= 0) {
-        const { a, b } = this;
-        get(f0, m0, a);
-        get(f1, m0 + 32, b);
+        this.fetch(f0, p, x, y, m0, size, a, 0, size);
+        this.fetch(f1, p, x, y, m0 + 32, size, b, 0, size);
         if (w) {
           const e0 = w.w[0][r0], e1 = w.w[1][r1], d = 1 << denom;
           const w0 = e0 ? e0[p * 2] : d, w1 = e1 ? e1[p * 2] : d;
           const off = (((e0 ? e0[p * 2 + 1] : 0) << up) + ((e1 ? e1[p * 2 + 1] : 0) << up) + 1) >> 1;
-          for (let i = 0; i < len; i++) a[i] = clip(((a[i] * w0 + b[i] * w1 + d) >> (denom + 1)) + off, max);
+          for (let j = 0, i = 0; j < size; j++) for (let k = o + j * stride, e = k + size; k < e; k++, i++) dst[k] = clip(((a[i] * w0 + b[i] * w1 + d) >> (denom + 1)) + off, max);
         } else {
           const w1 = st.implicit ? st.implicit[r0 * 32 + r1] : 32, w0 = 64 - w1;
-          if (w1 === 32) for (let i = 0; i < len; i++) a[i] = (a[i] + b[i] + 1) >> 1;
-          else for (let i = 0; i < len; i++) a[i] = clip((a[i] * w0 + b[i] * w1 + 32) >> 6, max);
+          if (w1 === 32) for (let j = 0, i = 0; j < size; j++) for (let k = o + j * stride, e = k + size; k < e; k++, i++) dst[k] = (a[i] + b[i] + 1) >> 1;
+          else for (let j = 0, i = 0; j < size; j++) for (let k = o + j * stride, e = k + size; k < e; k++, i++) dst[k] = clip((a[i] * w0 + b[i] * w1 + 32) >> 6, max);
         }
       } else {
-        const l = r0 >= 0 ? 0 : 1, a = this.a;
-        get(l ? f1 : f0, m0 + l * 32, a);
-        const e = w ? w.w[l][l ? r1 : r0] : null;
+        const l = r0 >= 0 ? 0 : 1, e = w ? w.w[l][l ? r1 : r0] : null;
+        this.fetch(l ? f1 : f0, p, x, y, m0 + l * 32, size, dst, o, stride);
         if (e) {
           const wt = e[p * 2], off = e[p * 2 + 1] << up, round = denom ? 1 << (denom - 1) : 0;
-          for (let i = 0; i < len; i++) a[i] = clip(((a[i] * wt + round) >> denom) + off, max);
+          for (let j = 0; j < size; j++) for (let k = o + j * stride, q = k + size; k < q; k++) dst[k] = clip(((dst[k] * wt + round) >> denom) + off, max);
         }
       }
-      for (let j = 0, i = 0; j < size; j++) for (let k = 0, q = o + j * stride; k < size; k++) dst[q + k] = this.a[i++];
     }
+  }
+
+  /** Interpolate a block of plane `p` at the vector at index `m`, to `dst` from `o` on with `D` samples per row. */
+  private fetch(f: Planes | null, p: number, x: number, y: number, m: number, size: number, dst: Samples, o: number, D: number) {
+    const mv = this.pic.mv;
+    if (!f) for (let j = 0; j < size; j++) dst.fill(this.grey, o + j * D, o + j * D + size);
+    else if (p === 0) this.luma(f.y, f.w, f.h, x, y, mv[m], mv[m + 1], size, dst, o, D);
+    else this.chroma(p === 1 ? f.u : f.v, f.w / 2, f.h / 2, x, y, mv[m], mv[m + 1], size, dst, o, D);
   }
 
   private srcO = 0;
@@ -471,52 +475,63 @@ class PictureRecon {
     return t;
   }
 
-  private luma(ref: Samples, stride: number, h: number, x: number, y: number, mx: number, my: number, n: number, dst: Samples) {
+  private luma(ref: Samples, stride: number, h: number, x: number, y: number, mx: number, my: number, n: number, dst: Samples, d: number, D: number) {
     const fx = mx & 3, fy = my & 3, clip = this.clip;
+    if (!fx && !fy) {
+      const s = this.source(ref, stride, h, x + (mx >> 2), y + (my >> 2), 0, n);
+      return void copyOut(s, this.srcO, this.srcS, n, dst, d, D);
+    }
     const s = this.source(ref, stride, h, x + (mx >> 2), y + (my >> 2), 2, n + 5), o = this.srcO, S = this.srcS;
-    if (!fx && !fy) return void copyOut(s, o, S, n, dst);
     if (!fy) {
-      halfH(s, o, S, n, dst, clip);
-      if (fx !== 2) avgWith(s, o + (fx >> 1), S, n, dst);
+      halfH(s, o, S, n, dst, d, D, clip);
+      if (fx !== 2) avgWith(s, o + (fx >> 1), S, n, dst, d, D);
     } else if (!fx) {
-      halfV(s, o, S, n, dst, clip);
-      if (fy !== 2) avgWith(s, o + (fy >> 1) * S, S, n, dst);
+      halfV(s, o, S, n, dst, d, D, clip);
+      if (fy !== 2) avgWith(s, o + (fy >> 1) * S, S, n, dst, d, D);
     } else if (fx === 2 || fy === 2) {
-      this.halfHV(s, o, S, n, dst);
+      this.halfHV(s, o, S, n, dst, d, D);
       if (fx === 2 && fy === 2) return;
-      if (fx === 2) halfH(s, o + (fy >> 1) * S, S, n, this.aux, clip);
-      else halfV(s, o + (fx >> 1), S, n, this.aux, clip);
-      avgWith(this.aux, 0, n, n, dst);
+      if (fx === 2) halfH(s, o + (fy >> 1) * S, S, n, this.aux, 0, n, clip);
+      else halfV(s, o + (fx >> 1), S, n, this.aux, 0, n, clip);
+      avgWith(this.aux, 0, n, n, dst, d, D);
     } else {
-      halfH(s, o + (fy >> 1) * S, S, n, dst, clip);
-      halfV(s, o + (fx >> 1), S, n, this.aux, clip);
-      avgWith(this.aux, 0, n, n, dst);
+      halfH(s, o + (fy >> 1) * S, S, n, dst, d, D, clip);
+      halfV(s, o + (fx >> 1), S, n, this.aux, 0, n, clip);
+      avgWith(this.aux, 0, n, n, dst, d, D);
     }
   }
 
-  private halfHV(s: Samples, o: number, S: number, n: number, dst: Samples) {
+  private halfHV(s: Samples, o: number, S: number, n: number, dst: Samples, d: number, D: number) {
     const m = this.mid, clip = this.clip;
-    for (let j = 0; j < n + 5; j++) {
-      const r = o + (j - 2) * S;
-      for (let i = 0; i < n; i++) {
-        const p = r + i;
-        m[j * n + i] = s[p - 2] + s[p + 3] - 5 * (s[p - 1] + s[p + 2]) + 20 * (s[p] + s[p + 1]);
+    for (let j = 0, k = 0; j < n + 5; j++) {
+      let p = o + (j - 2) * S, a = s[p - 2], b = s[p - 1], c = s[p], e = s[p + 1], f = s[p + 2];
+      for (const end = p + n; p < end; p++) {
+        const g = s[p + 3];
+        m[k++] = a + g - 5 * (b + f) + 20 * (c + e);
+        a = b, b = c, c = e, e = f, f = g;
       }
     }
     for (let j = 0, k = 0; j < n; j++) {
-      for (let i = 0; i < n; i++, k++) {
+      for (let q = d + j * D, e = q + n; q < e; q++, k++) {
         const v = m[k] + m[k + 5 * n] - 5 * (m[k + n] + m[k + 4 * n]) + 20 * (m[k + 2 * n] + m[k + 3 * n]);
-        dst[k] = clip[((v + 512) >> 10) + CLIP0];
+        dst[q] = clip[((v + 512) >> 10) + CLIP0];
       }
     }
   }
 
-  private chroma(ref: Samples, stride: number, h: number, x: number, y: number, mx: number, my: number, n: number, dst: Samples) {
-    const fx = mx & 7, fy = my & 7;
-    const s = this.source(ref, stride, h, x + (mx >> 3), y + (my >> 3), 0, n + 1), o = this.srcO, S = this.srcS;
-    const a = (8 - fx) * (8 - fy), b = fx * (8 - fy), c = (8 - fx) * fy, d = fx * fy;
-    for (let j = 0, k = 0; j < n; j++) {
-      for (let i = 0, p = o + j * S; i < n; i++, p++) dst[k++] = (a * s[p] + b * s[p + 1] + c * s[p + S] + d * s[p + S + 1] + 32) >> 6;
+  private chroma(ref: Samples, stride: number, h: number, x: number, y: number, mx: number, my: number, n: number, dst: Samples, d: number, D: number) {
+    const fx = mx & 7, fy = my & 7, more = fx || fy ? 1 : 0;
+    const s = this.source(ref, stride, h, x + (mx >> 3), y + (my >> 3), 0, n + more), o = this.srcO, S = this.srcS;
+    if (!more) return void copyOut(s, o, S, n, dst, d, D);
+    const a = (8 - fx) * (8 - fy), b = fx * (8 - fy), c = (8 - fx) * fy, e = fx * fy;
+    for (let j = 0; j < n; j++) {
+      let p = o + j * S, l = s[p], m = s[p + S];
+      for (let q = d + j * D, end = q + n; q < end; q++) {
+        p++;
+        const r = s[p], t = s[p + S];
+        dst[q] = (a * l + b * r + c * m + e * t + 32) >> 6;
+        l = r, m = t;
+      }
     }
   }
 
@@ -530,11 +545,11 @@ class PictureRecon {
       const st = this.slices[pic.sliceId[mb]], idc = st.hdr.deblockIdc;
       if (idc === 1) continue;
       const x = mb % W, y = (mb / W) | 0, oy = y * 16 * S + x * 16, oc = y * 8 * CS + x * 8;
-      const aOff = st.hdr.alphaOffset, bOff = st.hdr.betaOffset, t8 = pic.t8[mb] !== 0;
+      const aOff = st.hdr.alphaOffset, bOff = st.hdr.betaOffset, t8 = pic.t8[mb] !== 0, edges = this.uniform[mb] && !pic.nz[mb] ? 1 : 4;
       for (let dir = 0; dir < 2; dir++) {
         const nmb = dir ? mb - W : mb - 1, across = dir ? 1 : S, along = dir ? S : 1;
         const cAcross = dir ? 1 : CS, cAlong = dir ? CS : 1;
-        for (let e = 0; e < 4; e++) {
+        for (let e = 0; e < edges; e++) {
           let p = mb;
           if (e === 0) {
             if (dir ? y === 0 : x === 0) continue;
@@ -576,12 +591,20 @@ class PictureRecon {
     const a0 = refPic[ra], a1 = refPic[ra + 4], b0 = refPic[rb], b1 = refPic[rb + 4];
     if (!((a0 === b0 && a1 === b1) || (a0 === b1 && a1 === b0))) return true;
     const ma = m * 64 + a * 2, mb = n * 64 + b * 2;
-    const far = (i: number, j: number) => Math.abs(mv[i] - mv[j]) >= 4 || Math.abs(mv[i + 1] - mv[j + 1]) >= 4;
-    const straight = (a0 >= 0 && far(ma, mb)) || (a1 >= 0 && far(ma + 32, mb + 32));
-    const crossed = (a0 >= 0 && far(ma, mb + 32)) || (a1 >= 0 && far(ma + 32, mb));
+    // The usual case first.
+    if (a1 < 0 && b1 < 0) return far(mv, ma, mb);
+    const straight = (a0 >= 0 && far(mv, ma, mb)) || (a1 >= 0 && far(mv, ma + 32, mb + 32));
+    if (a0 !== a1 && a0 === b0) return straight;
+    const crossed = (a0 >= 0 && far(mv, ma, mb + 32)) || (a1 >= 0 && far(mv, ma + 32, mb));
     if (a0 === a1) return straight && crossed;
     return a0 === b0 ? straight : crossed;
   }
+}
+
+/** Whether two vectors are a sample or more apart. */
+function far(mv: Int16Array, i: number, j: number): boolean {
+  const x = mv[i] - mv[j], y = mv[i + 1] - mv[j + 1];
+  return x >= 4 || x <= -4 || y >= 4 || y <= -4;
 }
 
 function implicitWeights(s: SliceInfo, poc: number, stream: Stream): Int16Array {
@@ -606,26 +629,33 @@ function copyBlock(s: Samples, d: Samples, stride: number, x: number, y: number,
   }
 }
 
-function copyOut(s: Samples, o: number, S: number, n: number, dst: Samples) {
-  for (let j = 0, k = 0; j < n; j++) for (let i = 0, p = o + j * S; i < n; i++) dst[k++] = s[p++];
+// The interpolation functions write n x n samples to `dst` from `d` on, with `D` samples per row.
+
+function copyOut(s: Samples, o: number, S: number, n: number, dst: Samples, d: number, D: number) {
+  for (let j = 0; j < n; j++) for (let p = o + j * S, q = d + j * D, e = q + n; q < e;) dst[q++] = s[p++];
 }
 
-function avgWith(s: Samples, o: number, S: number, n: number, dst: Samples) {
-  for (let j = 0, k = 0; j < n; j++) for (let i = 0, p = o + j * S; i < n; i++, k++) dst[k] = (dst[k] + s[p++] + 1) >> 1;
+function avgWith(s: Samples, o: number, S: number, n: number, dst: Samples, d: number, D: number) {
+  for (let j = 0; j < n; j++) for (let p = o + j * S, q = d + j * D, e = q + n; q < e; q++) dst[q] = (dst[q] + s[p++] + 1) >> 1;
 }
 
-function halfH(s: Samples, o: number, S: number, n: number, dst: Samples, clip: Uint16Array) {
-  for (let j = 0, k = 0; j < n; j++) {
-    for (let i = 0, p = o + j * S; i < n; i++, p++) {
-      dst[k++] = clip[((s[p - 2] + s[p + 3] - 5 * (s[p - 1] + s[p + 2]) + 20 * (s[p] + s[p + 1]) + 16) >> 5) + CLIP0];
+function halfH(s: Samples, o: number, S: number, n: number, dst: Samples, d: number, D: number, clip: Uint16Array) {
+  for (let j = 0; j < n; j++) {
+    let p = o + j * S, a = s[p - 2], b = s[p - 1], c = s[p], e = s[p + 1], f = s[p + 2];
+    p += 3;
+    for (let q = d + j * D, end = q + n; q < end; q++) {
+      const g = s[p++];
+      dst[q] = clip[((a + g - 5 * (b + f) + 20 * (c + e) + 16) >> 5) + CLIP0];
+      a = b, b = c, c = e, e = f, f = g;
     }
   }
 }
 
-function halfV(s: Samples, o: number, S: number, n: number, dst: Samples, clip: Uint16Array) {
-  for (let j = 0, k = 0; j < n; j++) {
-    for (let i = 0, p = o + j * S; i < n; i++, p++) {
-      dst[k++] = clip[((s[p - 2 * S] + s[p + 3 * S] - 5 * (s[p - S] + s[p + 2 * S]) + 20 * (s[p] + s[p + S]) + 16) >> 5) + CLIP0];
+function halfV(s: Samples, o: number, S: number, n: number, dst: Samples, d: number, D: number, clip: Uint16Array) {
+  const S2 = 2 * S, S3 = 3 * S;
+  for (let j = 0; j < n; j++) {
+    for (let p = o + j * S, q = d + j * D, e = q + n; q < e; q++, p++) {
+      dst[q] = clip[((s[p - S2] + s[p + S3] - 5 * (s[p - S] + s[p + S2]) + 20 * (s[p] + s[p + S]) + 16) >> 5) + CLIP0];
     }
   }
 }
