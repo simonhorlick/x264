@@ -26,6 +26,7 @@ Everything is decoded in the browser and nothing is uploaded.
   blocks, PSNR, lookahead cost, VBV fill or the share of blocks that differ.
 - The picture can be the output, the prediction, the residual, the source or
   the error, coloured by any per-block figure, trace layers included.
+- Mean QP and PSNR in the Stream tab say over how many frames they are until all have been gone through.
 - Point at a block for each of its syntax elements with its cost, the blocks it
   was predicted from, its residual, and the cost of the modes x264 tried. Click
   to pin it.

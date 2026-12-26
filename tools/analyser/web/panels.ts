@@ -5,6 +5,7 @@ import { ZIGZAG_4x4, ZIGZAG_8x8 } from "../src/params.ts";
 import { COEF_CHROMA_AC, COEF_CHROMA_DC, COEF_LUMA_DC, I_16x16, I_4x4, I_8x8, I_PCM, K_NAMES, Pic, SyntaxElement } from "../src/pic.ts";
 import { FrameSummary, GROUP_OF, groupBits, GROUPS, mbBits } from "../src/summary.ts";
 import { COST_NAMES, LookMb, MbAnalysis, TraceSlicetype } from "../src/trace.ts";
+import { meanPsnr } from "../src/y4m.ts";
 import type { FrameView, MbView, PixelView, SliceView, StreamIndex, TraceIndex } from "./engine.ts";
 import {
   blockName, bytes, CHROMA_NAMES, esc, GROUP_LABELS, I16_NAMES, I4_MODES, I4_NAMES, int, num, pct, signed, TYPE_NAMES, vec,
@@ -421,13 +422,15 @@ export function streamPanel(sides: PanelSide[], firstDiff: string | null, totals
   const h: string[] = [], [a, b] = sides, ix = a.index;
   const facts = (s: PanelSide): [string, string][] => {
     const i = s.index, sec = i.fps ? i.pics.length * i.fps[1] / i.fps[0] : 0;
-    const done = s.summaries.filter((x) => x) as FrameSummary[], y = [...s.psnrY].filter((v) => Number.isFinite(v));
+    const done = s.summaries.filter((x) => x) as FrameSummary[], y = [...s.psnrY].filter((v) => !Number.isNaN(v));
+    // Frames are gone through in the background, so until all are done these change.
+    const over = (n: number) => n < i.pics.length ? ` <small>${int(n)} of ${int(i.pics.length)} frames</small>` : "";
     return [
       ["Picture", `${i.width}×${i.height}`], ["Frames", int(i.pics.length)], ["Frame rate", i.fps ? num(i.fps[0] / i.fps[1], 3).replace(/\.?0+$/, "") : "–"],
       ["Size", bytes(i.size)], ["Bitrate", sec ? `${int(i.size * 8 / sec / 1000)} kb/s` : "–"],
       ["Profile and level", `${PROFILES[i.profile] ?? i.profile} ${num(i.level / 10, 1)}`], ["Bit depth", String(i.bitDepth)], ["Entropy coder", i.cabac ? "CABAC" : "CAVLC"], ["Reference frames", String(i.refs)],
-      ["Mean QP", done.length ? num(done.reduce((t, x) => t + x.qp, 0) / done.length, 2) : "–"],
-      ...(y.length ? [["Mean luma PSNR", num(y.reduce((t, v) => t + v, 0) / y.length, 3)] as [string, string]] : []),
+      ["Mean QP", done.length ? num(done.reduce((t, x) => t + x.qp, 0) / done.length, 2) + over(done.length) : "–"],
+      ...(y.length ? [["Mean luma PSNR", num(meanPsnr(y), 3) + over(y.length)] as [string, string]] : []),
       ["Encoder trace", s.traceName ? esc(s.traceName) : "none"],
     ];
   };

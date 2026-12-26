@@ -112,6 +112,9 @@ export function mbSsd(a: Planes, b: Planes, mb: number): [number, number] {
 /** Peak signal to noise ratio from a sum of squared errors over `n` samples of `depth` bits. */
 export const psnr = (ssd: number, n: number, depth: number) => ssd ? 10 * Math.log10(((1 << depth) - 1) ** 2 * n / ssd) : Infinity;
 
+/** Mean over frames. As x264 has it, one without any error counts as 100 dB. */
+export const meanPsnr = (frames: number[]) => frames.reduce((s, v) => s + Math.min(100, v), 0) / frames.length;
+
 /** What to multiply a squared error by to have it in steps of 8 bits, so that it means the same at any depth. */
 export const errorScale = (depth: number) => 1 / 4 ** (depth - 8);
 

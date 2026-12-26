@@ -198,7 +198,7 @@ async function addStream({ name, data }: Named<Blob>) {
   };
   if (comparing()) state.sides.pop()!.client.close();
   state.sides.push(s);
-  if (state.source) client.call("source", state.source.data).catch((e) => complain(e, `${state.source?.name}: `));
+  if (state.source) attach(s, state.source.data).catch((e) => complain(e, `${state.source?.name}: `));
   arrange();
 }
 
@@ -218,9 +218,15 @@ async function addTrace({ name, data }: Named<Blob>) {
   throw problem;
 }
 
+/** Have a stream measured against a source, forgetting what came of another. */
+function attach(s: Side, data: Named["data"]) {
+  s.psnrY.fill(NaN), s.psnrC.fill(NaN);
+  return s.client.call("source", data);
+}
+
 async function addSource({ name, data }: Named) {
   if (!state.sides.length) throw new Error("open a stream first");
-  await Promise.all(state.sides.map((s) => s.client.call("source", data)));
+  await Promise.all(state.sides.map((s) => attach(s, data)));
   state.source = { name, data };
   reload();
 }

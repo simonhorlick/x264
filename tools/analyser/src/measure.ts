@@ -4,7 +4,7 @@ import { compareSignatures, DIFF_KINDS, signature } from "./diff.ts";
 import { Planes, Reconstructor } from "./recon.ts";
 import { Decoded, Stream } from "./stream.ts";
 import { GROUPS, summarise } from "./summary.ts";
-import { planeSsd, psnr, Y4m } from "./y4m.ts";
+import { meanPsnr, planeSsd, psnr, Y4m } from "./y4m.ts";
 
 /** What the encoder says it is and how it was set. */
 export interface About {
@@ -75,10 +75,11 @@ export function measureQuality(s: Stream, e: Encode, source: Y4m) {
   const sps = s.sps!, n = s.pics.length, size = sps.width * sps.height, recon = new Reconstructor(s);
   if (source.width !== sps.width || source.height !== sps.height) throw new Error(`the source is ${source.width}x${source.height}, the stream ${sps.width}x${sps.height}`);
   if (source.count < n) throw new Error(`the stream has ${n} frames, the source only ${source.count}`);
+  const planes: [number[], number[], number[]] = [[], [], []];
   for (const p of s.pics) {
     const out = recon.picture(p.id), src = source.frame(p.display, sps.bitDepth)!;
-    // As x264 does it, a frame without any error counts as 100 dB.
-    planeSsd(out, src, sps).forEach((ssd, i) => e.psnr[i] += Math.min(100, psnr(ssd, i ? size / 4 : size, sps.bitDepth)) / n);
+    planeSsd(out, src, sps).forEach((ssd, i) => planes[i].push(psnr(ssd, i ? size / 4 : size, sps.bitDepth)));
     e.ssim += ssim(out, src, sps.width, sps.height) / n;
   }
+  e.psnr = [meanPsnr(planes[0]), meanPsnr(planes[1]), meanPsnr(planes[2])];
 }
