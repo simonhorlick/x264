@@ -6,7 +6,8 @@ import { Planes } from "../src/recon.ts";
 import { FrameSummary, GROUPS } from "../src/summary.ts";
 import { Client, Closed } from "./client.ts";
 import { clipsPage, ClipsView, firstView, rateSwitch } from "./clips.ts";
-import { compareSignatures, FrameView, MbView, PixelView, Remote, ScanItem, StreamIndex } from "./engine.ts";
+import type { Layout } from "../src/y4m.ts";
+import { compareSignatures, FrameView, MbView, PixelView, Remote, ScanItem, StreamIndex, SourceIndex } from "./engine.ts";
 import { esc, GROUP_LABELS, int, num, pct, short, signed, TYPE_NAMES } from "./format.ts";
 import { probe } from "./graph.ts";
 import { Layer, PIC_LAYERS, TRACE_LAYERS } from "./layers.ts";
@@ -38,7 +39,7 @@ const PATIENCE_MS = 150;
 
 const state = {
   sides: [] as Side[],
-  source: null as Named | null,
+  source: null as Named & { index: SourceIndex } | null,
   /** Counts up whenever files come or go, to recognise answers that are out of date. */
   generation: 0,
   /** Display position asked for, and the one on show. */
@@ -110,6 +111,7 @@ function redraw(...what: (keyof typeof dirty)[]) {
     if (dirty.timeline) dirty.timeline = false, renderTimeline();
     if (dirty.picture) dirty.picture = false, renderPicture();
     if (dirty.panel) dirty.panel = false, renderPanel();
+    if (needsSource()) compare();
   });
 }
 
@@ -233,8 +235,8 @@ function attach(s: Side, data: Named["data"]) {
 
 async function addSource({ name, data }: Named) {
   if (!state.sides.length) throw new Error("open a stream first");
-  await Promise.all(state.sides.map((s) => attach(s, data)));
-  state.source = { name, data };
+  const [index] = await Promise.all(state.sides.map((s) => attach(s, data)));
+  state.source = { name, data, index };
   reload();
 }
 
@@ -325,9 +327,7 @@ async function show() {
       if (gen !== state.generation) continue;
       let problem = "";
       const pixels = sides.map((s, i) => ids[i] === undefined ? null : s.client.call("pixels", ids[i]).then((p) => {
-        if (!p) return;
-        picture(s, p);
-        compare(s, p).catch(complain);
+        if (p) picture(s, p);
       }, (e) => {
         if (gen === state.generation && state.frame === f) $("note").textContent = problem = messageOf(e);
       }));
@@ -363,14 +363,43 @@ function picture(s: Side, p: PixelView) {
   redraw("picture", "panel");
 }
 
-/** Add the source to a picture. Nobody has to wait for it to see the picture. */
-async function compare(s: Side, p: PixelView) {
-  const x = state.source && await s.client.call("against", p.id);
-  if (!x) return;
-  Object.assign(p, x);
-  if (s.pixels !== p) return;
-  s.bases.clear();
-  redraw("picture", "panel");
+/** Whether something on show is about the source, which may have to come over a network. */
+const needsSource = () => !!state.source && (["source", "error"].includes(select("base").value) || select("layer").value === MSE.key || (state.tab === "block" && target() >= 0));
+
+/** Samples of the source frame last needed, as all streams compare with the same. */
+let held: { url: string; frame: number; bytes: Promise<Uint8Array>; stop: AbortController } | null = null;
+function sourceBytes({ url }: Remote, { start, length, stride }: Layout, frame: number): Promise<Uint8Array> {
+  if (held?.url === url && held.frame === frame) return held.bytes;
+  held?.stop.abort();
+  const stop = new AbortController(), from = start + frame * stride;
+  const read = async () => {
+    const r = await fetch(url, { headers: { range: `bytes=${from}-${from + length - 1}` }, signal: stop.signal }), b = new Uint8Array(await r.arrayBuffer());
+    if (r.status !== 206 || b.length !== length) throw new Error("the server no longer sends the source");
+    return b;
+  };
+  held = { url, frame, bytes: read(), stop };
+  return held.bytes;
+}
+
+const compared = new WeakSet<PixelView>();
+/** Add the source to the pictures on show that do without so far. */
+async function compare() {
+  const { data, index } = state.source!, f = state.shown, todo = state.sides.filter((s) => s.pixels && !s.pixels.source && !compared.has(s.pixels));
+  if (!todo.length || f < 0 || f >= index.count) return;
+  for (const s of todo) compared.add(s.pixels!);
+  try {
+    const bytes = data instanceof Blob ? undefined : await sourceBytes(data, index.layout, f);
+    await Promise.all(todo.map(async (s) => {
+      const p = s.pixels, x = p && await s.client.call("against", p.id, bytes);
+      if (!x || s.pixels !== p) return;
+      // Another object, as what is drawn is kept for as long as the picture is the same.
+      s.pixels = { ...p, ...x };
+      s.bases.clear();
+      redraw("picture", "panel");
+    }));
+  } catch (e) {
+    if (state.shown === f) complain(e);
+  }
 }
 
 let asking = false;

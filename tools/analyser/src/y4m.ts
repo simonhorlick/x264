@@ -22,6 +22,12 @@ function dither(src: Samples, from: number, depth: number, w: number, h: number)
   return out;
 }
 
+export interface Layout {
+  start: number;
+  length: number;
+  stride: number;
+}
+
 /** The source clip, for comparing against. 4:2:0 y4m only. */
 export class Y4m {
   readonly width: number;
@@ -66,9 +72,9 @@ export class Y4m {
     return this.head + Math.min(frames, this.count) * this.stride;
   }
 
-  /** Where the samples of a frame are in the file: offset and length. */
-  span(i: number): [number, number] {
-    return [this.start + i * this.stride, this.stride - this.start + this.head];
+  /** Where the samples of the first frame are in the file, how many bytes a frame has, and how far apart frames are. */
+  get layout(): Layout {
+    return { start: this.start, length: this.stride - this.start + this.head, stride: this.stride };
   }
 
   /**
@@ -79,7 +85,7 @@ export class Y4m {
     if (i < 0 || i >= this.count) return null;
     const p = new Planes((this.width + 15) & ~15, (this.height + 15) & ~15, depth);
     const cw = (this.width + 1) >> 1, ch = (this.height + 1) >> 1;
-    const raw = bytes ?? this.src.read(...this.span(i));
+    const raw = bytes ?? this.src.read(this.start + i * this.stride, this.layout.length);
     // Words must be aligned, which the copy is.
     const data = this.depth > 8 ? new Uint16Array(raw.slice().buffer) : raw;
     let o = 0;

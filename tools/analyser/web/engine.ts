@@ -8,7 +8,7 @@ import type { WeightTable } from "../src/slice.ts";
 import { Overhead, Stream } from "../src/stream.ts";
 import { FrameSummary, summarise } from "../src/summary.ts";
 import { LookMb, MbAnalysis, Trace, TraceFrame } from "../src/trace.ts";
-import { ByteSource, errorScale, frameSsd, mbSsd, psnr, Y4m } from "../src/y4m.ts";
+import { ByteSource, errorScale, frameSsd, Layout, mbSsd, psnr, Y4m } from "../src/y4m.ts";
 import { Layer, traceLayers } from "./layers.ts";
 
 export interface PicHead {
@@ -93,6 +93,10 @@ export interface PixelView {
   /** Mean squared luma error per macroblock against the source, in steps of 8 bits. */
   mse: Float32Array | null;
 }
+export interface SourceIndex {
+  count: number;
+  layout: Layout;
+}
 export type Against = Pick<PixelView, "source" | "mse">;
 
 export interface MbView {
@@ -136,12 +140,12 @@ export interface Ops {
   frame: (id: number, withSignature: boolean) => FrameView;
   /** Null when a later call made this one pointless. */
   pixels: (id: number) => PixelView | null;
-  /** The source of the picture asked for last, which may take a while to get here. Null if there is none, or another picture is wanted by now. */
-  against: (id: number) => Against | null;
+  /** The source of the picture asked for last, from its samples if the file is on a server. Null if there is none, or another picture is wanted by now. */
+  against: (id: number, bytes?: Uint8Array) => Against | null;
   reference: (id: number) => Planes | null;
   mb: (id: number, mb: number) => MbView;
   trace: (data: Blob | Uint8Array) => TraceIndex;
-  source: (data: Blob | Uint8Array | Remote) => { count: number };
+  source: (data: Blob | Uint8Array | Remote) => SourceIndex;
 }
 export type OpName = keyof Ops;
 
@@ -325,17 +329,10 @@ export class Engine {
     return { id, ...this.recon.detail(id), source: null, mse: null };
   }
 
-  async against(id: number): Promise<Against | null> {
+  async against(id: number, bytes?: Uint8Array): Promise<Against | null> {
     await this.showing;
     const y = this.y4m, display = this.displayOf(id), depth = this.stream.sps!.bitDepth;
     if (!y || id !== this.wanted || display >= y.count) return null;
-    let bytes: Uint8Array | undefined;
-    if (this.remote) {
-      const [from, n] = y.span(display), r = await fetch(this.remote.url, { headers: { range: `bytes=${from}-${from + n - 1}` } });
-      bytes = new Uint8Array(await r.arrayBuffer());
-      if (r.status !== 206 || bytes.length !== n) throw new Error("the server no longer sends the source");
-      if (id !== this.wanted || y !== this.y4m) return null;
-    }
     const source = y.frame(display, depth, bytes)!, out = this.recon.picture(id), scale = errorScale(depth) / 256;
     return { source, mse: Float32Array.from({ length: source.w * source.h >> 8 }, (_, mb) => mbSsd(out, source, mb)[0] * scale) };
   }
@@ -382,7 +379,7 @@ export class Engine {
     };
   }
 
-  async source(data: Blob | Uint8Array | Remote): Promise<{ count: number }> {
+  async source(data: Blob | Uint8Array | Remote): Promise<SourceIndex> {
     const y = new Y4m(await sourceOf(data)), sps = this.stream.sps!;
     if (y.width !== sps.width || y.height !== sps.height) {
       throw new Error(`the source is ${y.width}x${y.height}, the stream ${sps.width}x${sps.height}`);
@@ -395,7 +392,7 @@ export class Engine {
         if (!ok) this.measure(y, token);
       });
     } else this.measure(y, token);
-    return { count: y.count };
+    return { count: y.count, layout: y.layout };
   }
 
   /** Take what the server measured, a line at a time. False if it cannot. */

@@ -121,7 +121,8 @@ is done only once: the figures are kept in `~/.cache/x264-analyser`. The directo
 can still be filled. Nothing is written to them. `--jobs` sets how many pairs are measured at a time.
 
 With results or directories open, the server also compares each frame of an open clip with its source and sends only
-the figures, so that the source need not go over the network. The page fetches single frames of it, for those looked at.
+the figures, so that the source need not go over the network. The page fetches single frames of it, when something is shown that
+needs them: the source, the error against it, or the details of a block.
 
 The page is served to this machine only. For others, name the address to listen at with `--host`.
 
